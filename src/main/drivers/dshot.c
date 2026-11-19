@@ -34,7 +34,9 @@
 #ifdef USE_DSHOT
 
 #include "build/debug.h"
+#if !defined(SIMULATOR_BUILD)
 #include "build/atomic.h"
+#endif
 
 #include "common/filter.h"
 #include "common/maths.h"
@@ -124,7 +126,11 @@ FAST_CODE uint16_t prepareDshotPacket(dshotProtocolControl_t *pcb)
 {
     uint16_t packet;
 
+#if defined(SIMULATOR_BUILD)
+    {
+#else
     ATOMIC_BLOCK(NVIC_PRIO_DSHOT_DMA) {
+#endif
         packet = (pcb->value << 1) | (pcb->requestTelemetry ? 1 : 0);
         pcb->requestTelemetry = false;    // reset telemetry request to make sure it's triggered only once in a row
     }
