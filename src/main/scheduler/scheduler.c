@@ -563,6 +563,11 @@ FAST_CODE void scheduler(void)
             }
 #if !defined(UNIT_TEST)
             while (schedLoopRemainingCycles > 0) {
+#if defined(SIMULATOR_BUILD)
+                if (simulatorLockstepActive()) {
+                    break; // virtual time is frozen within a lockstep tick
+                }
+#endif
                 nowCycles = getCycleCounter();
                 schedLoopRemainingCycles = cmpTimeCycles(nextTargetCycles, nowCycles);
             }

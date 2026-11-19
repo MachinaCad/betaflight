@@ -267,3 +267,11 @@ int targetParseArgs(int argc, char * argv[]);
 #ifdef CONFIG_IN_FILE
 const char *targetGetConfigFile(void);
 #endif
+
+// Machina lockstep fork: DShot motor output with simulated bidirectional telemetry,
+// so the RPM filter runs on per-motor eRPM injected by the simulator.
+#define USE_DSHOT
+#define USE_DSHOT_TELEMETRY
+#define USE_RPM_FILTER
+#undef USE_DSHOT_BITBANG
+#undef USE_DSHOT_TELEMETRY_STATS

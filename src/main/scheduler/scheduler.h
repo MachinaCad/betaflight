@@ -276,3 +276,7 @@ uint32_t getCpuPercentageLate(void);
 void schedulerEnableGyro(void);
 uint16_t getAverageSystemLoadPercent(void);
 float schedulerGetCycleTimeMultiplier(void);
+
+#if defined(SIMULATOR_BUILD)
+bool simulatorLockstepActive(void);
+#endif

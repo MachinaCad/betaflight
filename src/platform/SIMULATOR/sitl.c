@@ -82,6 +82,56 @@
 #include "udplink.h"
 #include "sitl_gyro.h"
 
+// Machina lockstep fork. With --lockstep the simulator owns the clock: each state packet
+// sets virtual time, the main loop runs a fixed number of scheduler passes, replies with
+// the motor outputs and blocks for the next packet. Per-motor eRPM in the state packet is
+// injected as bidirectional DShot telemetry, so the RPM filter runs.
+#include "drivers/dshot.h"
+#include "flight/rpm_filter.h"
+#include "sensors/gyro.h"
+
+typedef struct {
+    fdm_packet fdm;
+    double erpm[4];
+    uint16_t rc[SIMULATOR_MAX_RC_CHANNELS];
+    uint32_t flags;  // bit 0: rc[] holds a fresh RC frame
+    uint32_t spare;
+} lockstepStatePacket_t;
+
+typedef struct {
+    double timestamp;  // echo of the state packet this reply answers
+    float motor[4];    // normalised DShot throttle, 0..1
+    float motorHz[4];  // filtered motor frequency the RPM filter uses
+    float notchHz[4];  // first-harmonic notch centre per motor
+    float gyro[3];     // gyro.gyroADC, deg/s
+    float gyroFiltered[3];
+    uint32_t armingDisableFlags;
+    uint32_t armed;
+} lockstepReplyPacket_t;
+
+static bool lockstepEnabled = false;
+static bool lockstepStarted = false;
+static unsigned lockstepPasses = 16;
+static uint64_t lockstepInitUs = 0;
+static uint64_t lockstepNowUs = 0;
+static int64_t lockstepOffsetUs = 0;
+static lockstepStatePacket_t lockstepState;
+static float lockstepMotorValue[MAX_SUPPORTED_MOTORS];
+static void lockstepTick(void);
+
+bool simulatorLockstepActive(void)
+{
+    return lockstepEnabled;
+}
+
+static uint64_t lockstepMicros(void)
+{
+    if (!lockstepStarted) {
+        return lockstepInitUs++;  // deterministic boot clock: one microsecond per read
+    }
+    return lockstepNowUs;
+}
+
 // ENABLE_GAZEBO_BRIDGE is a boolean selector for the gyro yaw sign (passed to
 // sitlGyroBodyFromSim below). target.h defaults it to 1; configs set 0 for the
 // legacy bridges. Require it to be explicitly 0 or 1 so an accidental non-boolean
@@ -214,6 +264,7 @@ int targetParseArgs(int argc, char * argv[])
 #ifdef CONFIG_IN_FILE
             printf("  --config <file>    Load CLI config file, save to EEPROM, and exit\n");
 #endif
+            printf("  --lockstep         Wait for each state packet; no wall clock\n");
             printf("  --gpx              Write GPS track to sitl_track.gpx\n");
             printf("  --help, -h         Show this help message\n");
             exit(0);
@@ -224,6 +275,10 @@ int targetParseArgs(int argc, char * argv[])
         } else if (strcmp(argv[i], "--ip") == 0 && i + 1 < argc) {
             strncpy(simulator_ip, argv[++i], sizeof(simulator_ip) - 1);
             simulator_ip[sizeof(simulator_ip) - 1] = '\0';
+        } else if (strcmp(argv[i], "--lockstep") == 0) {
+            lockstepEnabled = true;
+        } else if (strcmp(argv[i], "--lockstep-passes") == 0 && i + 1 < argc) {
+            lockstepPasses = (unsigned)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--gpx") == 0) {
             gpxEnabled = true;
         } else {
@@ -282,7 +337,7 @@ static void updateState(const fdm_packet* pkt)
     clock_gettime(CLOCK_MONOTONIC, &now_ts);
 
     const uint64_t realtime_now = micros64_real();
-    if (realtime_now > last_realtime + 500*1e3) { // 500ms timeout
+    if (!lockstepEnabled && realtime_now > last_realtime + 500*1e3) { // 500ms timeout
         last_timestamp = pkt->timestamp;
         last_realtime = realtime_now;
         sendMotorUpdate();
@@ -467,7 +522,7 @@ static void updateState(const fdm_packet* pkt)
     imuUpdateAttitude(micros());
 #endif
 
-    if (deltaSim < 0.02 && deltaSim > 0) { // simulator should run faster than 50Hz
+    if (!lockstepEnabled && deltaSim < 0.02 && deltaSim > 0) { // simulator should run faster than 50Hz
 //        simRate = simRate * 0.5 + (1e6 * deltaSim / (realtime_now - last_realtime)) * 0.5;
         struct timespec out_ts;
         timeval_sub(&out_ts, &now_ts, &last_ts);
@@ -619,6 +674,9 @@ void systemInit(void)
     ret = udpInit(&rcLink, NULL, PORT_RC, true);
     printf("[SITL] start UDP server for RC input @%d...%d\n", PORT_RC, ret);
 
+    if (lockstepEnabled) {
+        return;  // the main loop receives state packets itself
+    }
     ret = pthread_create(&udpWorker, NULL, udpThread, NULL);
     if (ret != 0) {
         printf("Create udpWorker error!\n");
@@ -693,6 +751,9 @@ uint64_t millis64_real(void)
 
 uint64_t micros64(void)
 {
+    if (lockstepEnabled) {
+        return lockstepMicros();
+    }
     static uint64_t last = 0;
     static uint64_t out = 0;
     uint64_t now = nanos64_real();
@@ -705,6 +766,9 @@ uint64_t micros64(void)
 
 uint64_t millis64(void)
 {
+    if (lockstepEnabled) {
+        return lockstepMicros() / 1000;
+    }
     static uint64_t last = 0;
     static uint64_t out = 0;
     uint64_t now = nanos64_real();
@@ -760,16 +824,29 @@ static void microsleep(uint32_t usec)
 
 void delayMicroseconds(uint32_t us)
 {
+    if (lockstepEnabled) {
+        return;
+    }
     microsleep(us / simRate);
 }
 
 void delayMicroseconds_real(uint32_t us)
 {
+    if (lockstepEnabled) {
+        lockstepTick();
+        return;
+    }
     microsleep(us);
 }
 
 void delay(uint32_t ms)
 {
+    if (lockstepEnabled) {
+        if (!lockstepStarted) {
+            lockstepInitUs += 1000 * (uint64_t)ms;
+        }
+        return;
+    }
     uint64_t start = millis64();
 
     while ((millis64() - start) < ms) {
@@ -872,6 +949,9 @@ static void pwmCompleteMotorUpdate(void)
         pwmPkt.motor_speed[i] = motorsPwm[i] / outScale;
     }
 
+    if (lockstepEnabled) {
+        return;
+    }
     // get one "fdm_packet" can only send one "servo_packet"!!
     if (pthread_mutex_trylock(&updateLock) != 0) return;
     udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
@@ -925,6 +1005,116 @@ bool motorPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig,
     }
 
     return true;
+}
+
+bool useDshotTelemetry = false;
+FAST_DATA_ZERO_INIT dshotTelemetryCycleCounters_t dshotDMAHandlerCycleCounters;
+
+static void sitlDshotWrite(uint8_t index, float value)
+{
+    if (index < MAX_SUPPORTED_MOTORS) {
+        const float throttle = value < 48.0f ? 0.0f : (value - 48.0f) / 1999.0f;
+        lockstepMotorValue[index] = throttle;
+        motorsPwm[index] = (int16_t)lrintf(throttle * 1000.0f);
+    }
+}
+
+static void sitlDshotWriteInt(uint8_t index, uint16_t value)
+{
+    sitlDshotWrite(index, (float)value);
+}
+
+static const motorVTable_t dshotVTable = {
+    .postInit = motorPostInitNull,
+    .convertExternalToMotor = dshotConvertFromExternal,
+    .convertMotorToExternal = dshotConvertToExternal,
+    .enable = pwmEnableMotors,
+    .disable = pwmDisableMotors,
+    .isMotorEnabled = pwmIsMotorEnabled,
+    .decodeTelemetry = motorDecodeTelemetryNull,
+    .write = sitlDshotWrite,
+    .writeInt = sitlDshotWriteInt,
+    .updateComplete = pwmCompleteMotorUpdate,
+    .shutdown = pwmShutdownPulsesForAllMotors,
+    .requestTelemetry = NULL,
+    .isMotorIdle = NULL,
+    .getMotorIO = NULL,
+};
+
+bool dshotPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig)
+{
+    if (!device) {
+        return false;
+    }
+    pwmMotorCount = device->count;
+    dshotMotorCount = device->count;
+    device->vTable = &dshotVTable;
+    useDshotTelemetry = motorConfig->useDshotTelemetry;
+    for (int i = 0; i < MAX_SUPPORTED_MOTORS && i < pwmMotorCount; i++) {
+        pwmMotors[i].enabled = true;
+    }
+    return true;
+}
+
+// Encode eRPM the way a bidirectional-DShot ESC does (GCR period, eeem mmmm mmmm) and
+// hand it to the stock decoder, which updateDshotTelemetry() runs in the filter task.
+static void lockstepInjectErpm(void)
+{
+    for (int i = 0; i < 4 && i < MAX_SUPPORTED_MOTORS; i++) {
+        uint16_t raw = 0x0fff;  // zero eRPM
+        if (lockstepState.erpm[i] > 1000.0) {
+            const uint32_t period = (uint32_t)llround(60e6 / lockstepState.erpm[i]);
+            unsigned e = 0;
+            while ((period >> e) >= 512 && e < 7) {
+                e++;
+            }
+            if ((period >> e) < 512) {
+                raw = (uint16_t)((e << 9) | (period >> e));
+            }
+        }
+        dshotTelemetryState.motorState[i].rawValue = raw;
+    }
+    dshotTelemetryState.rawValueState = DSHOT_RAW_VALUE_STATE_NOT_PROCESSED;
+}
+
+static void lockstepTick(void)
+{
+    static unsigned passes = 0;
+    if (lockstepStarted) {
+        if (++passes < lockstepPasses) {
+            return;
+        }
+        passes = 0;
+        lockstepReplyPacket_t r;
+        memset(&r, 0, sizeof(r));
+        r.timestamp = lockstepState.fdm.timestamp;
+        for (int i = 0; i < 4; i++) {
+            r.motor[i] = lockstepMotorValue[i];
+            r.motorHz[i] = getMotorFrequencyHz(i);
+            r.notchHz[i] = rpmFilterGetNotchHz(i);
+        }
+        for (int a = 0; a < 3; a++) {
+            r.gyro[a] = gyro.gyroADC[a];
+            r.gyroFiltered[a] = gyro.gyroADCf[a];
+        }
+        r.armingDisableFlags = (uint32_t)getArmingDisableFlags();
+        r.armed = ARMING_FLAG(ARMED) ? 1 : 0;
+        udpSend(&pwmLink, &r, sizeof(r));
+    }
+    while (udpRecv(&stateLink, &lockstepState, sizeof(lockstepState), 1000) != (int)sizeof(lockstepState)) {
+        // the simulator owns the clock: wait for it
+    }
+    const int64_t simUs = llround(lockstepState.fdm.timestamp * 1e6);
+    if (!lockstepStarted) {
+        lockstepOffsetUs = (int64_t)lockstepInitUs - simUs;
+        lockstepStarted = true;
+    }
+    lockstepNowUs = (uint64_t)(simUs + lockstepOffsetUs);
+    updateState(&lockstepState.fdm);
+    if (lockstepState.flags & 1) {
+        rxUpdateUdpChannels(lockstepState.rc, SIMULATOR_MAX_RC_CHANNELS);
+    }
+    lockstepInjectErpm();
 }
 
 // stack part
