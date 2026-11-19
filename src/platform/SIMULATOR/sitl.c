@@ -87,6 +87,7 @@
 // the motor outputs and blocks for the next packet. Per-motor eRPM in the state packet is
 // injected as bidirectional DShot telemetry, so the RPM filter runs.
 #include "drivers/dshot.h"
+#include "drivers/dshot_command.h"
 #include "flight/rpm_filter.h"
 #include "sensors/gyro.h"
 
@@ -284,6 +285,8 @@ int targetParseArgs(int argc, char * argv[])
 #endif
             printf("  --lockstep         Wait for each state packet; no wall clock\n");
             printf("  --port-offset <n>  Add n to every UDP port (9001-9004) and TCP port (5761-)\n");
+            printf("  --dshot-detect-ms <ms>  The ESCs' DShot protocol detection after power-on,\n"
+                   "                     which arming waits for (default 3000; 0: ready at once)\n");
             printf("  --gpx              Write GPS track to sitl_track.gpx\n");
             printf("  --help, -h         Show this help message\n");
             exit(0);
@@ -300,6 +303,8 @@ int targetParseArgs(int argc, char * argv[])
             lockstepPasses = (unsigned)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--port-offset") == 0 && i + 1 < argc) {
             portOffset = (int)parseLongArg("--port-offset", argv[++i], 0, PORT_OFFSET_MAX);
+        } else if (strcmp(argv[i], "--dshot-detect-ms") == 0 && i + 1 < argc) {
+            dshotSetProtocolDetectionDelayMs((int32_t)parseLongArg("--dshot-detect-ms", argv[++i], 0, 60000));
         } else if (strcmp(argv[i], "--gpx") == 0) {
             gpxEnabled = true;
         } else {

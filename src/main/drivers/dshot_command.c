@@ -41,6 +41,20 @@
 #define DSHOT_BEEP_DELAY_US 100000
 #define DSHOT_MAX_COMMANDS 3
 
+#if defined(SIMULATOR_BUILD)
+// An ESC needs DSHOT_PROTOCOL_DETECTION_DELAY_MS after power-on to detect the protocol, and arming
+// waits for it. A simulated ESC needs only what its model says, so the simulator sets the delay
+// (Machina fork, sitl.c --dshot-detect-ms); hardware builds keep the fixed delay.
+static int32_t dshotProtocolDetectionDelayMs = DSHOT_PROTOCOL_DETECTION_DELAY_MS;
+
+void dshotSetProtocolDetectionDelayMs(int32_t delayMs)
+{
+    dshotProtocolDetectionDelayMs = delayMs;
+}
+#else
+#define dshotProtocolDetectionDelayMs DSHOT_PROTOCOL_DETECTION_DELAY_MS
+#endif
+
 typedef enum {
     DSHOT_COMMAND_STATE_IDLEWAIT,   // waiting for motors to go idle
     DSHOT_COMMAND_STATE_STARTDELAY, // initial delay period before a sequence of commands
@@ -153,7 +167,7 @@ bool dshotStreamingCommandsAreEnabled(void)
     bool goodMotorDetectDelay;
 
     if (firstCommand) {
-        goodMotorDetectDelay = motorGetMotorEnableTimeMs() && (cmpTimeMs(millis(), motorGetMotorEnableTimeMs()) > DSHOT_PROTOCOL_DETECTION_DELAY_MS);
+        goodMotorDetectDelay = motorGetMotorEnableTimeMs() && (cmpTimeMs(millis(), motorGetMotorEnableTimeMs()) > dshotProtocolDetectionDelayMs);
 
         if (goodMotorDetectDelay) {
             firstCommand = false;

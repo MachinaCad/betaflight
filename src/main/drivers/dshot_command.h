@@ -74,3 +74,6 @@ bool dshotCommandIsProcessing(void);
 uint8_t dshotCommandGetCurrent(unsigned index);
 bool dshotCommandOutputIsEnabled(unsigned motorCount);
 bool dshotStreamingCommandsAreEnabled(void);
+#if defined(SIMULATOR_BUILD)
+void dshotSetProtocolDetectionDelayMs(int32_t delayMs);
+#endif
