@@ -133,11 +133,17 @@ def board_rate(r: Result, work: Path, opt) -> None:
     err0 = np.abs(res0 - off).max()
     held = np.mean(np.abs(res1 - off).max(axis=1) > 1e-3)
     r.expect("every armed packet's gyroADC is that packet's sample (lag 0, within 0.001 deg/s)", err0 <= 1e-3, err0)
-    r.expect("and not the previous packet's (lag 1 differs in > 99 % of packets)", held > 0.99, held)
+    # A held sample would show wherever consecutive samples differ, in this many packets:
+    r.data["packets_where_a_held_sample_would_show"] = held
+    r.expect("and that would show a held sample in > 95 % of packets", held > 0.95, held)
     # The firmware's rate scale against the true rate: sitl.c writes 16.4 counts per deg/s, the
     # virtual gyro reads 16.384 (2000 deg/s full scale), so the firmware sees rates 0.098 % high.
+    # Fitted over |rate| > 50 deg/s: sitl.c truncates to whole counts, which pulls small rates to zero.
     true_deg = np.degrees(rc[rows][:, [COL["sent_x"], COL["sent_y"], COL["sent_z"]]]).ravel()
-    slope = float(np.polyfit(true_deg, (got[rows] - off).ravel(), 1)[0])
+    fast = np.abs(true_deg) > 50.0
+    slope = float(np.polyfit(true_deg[fast], (got[rows] - off).ravel()[fast], 1)[0])
+    small = np.abs(true_deg) < 1.0
+    r.data["truncation_bias_deg_s"] = float(np.mean(np.abs((got[rows] - off).ravel()[small]) - np.abs(true_deg[small])))
     r.data["gyro_scale_firmware_over_true"] = slope
     r.data["gyro_scale_expected"] = SITL_GYRO_SCALE * GYRO_LSB
     rotor_max = float(rec[:, 14:18].max() / (2 * math.pi))

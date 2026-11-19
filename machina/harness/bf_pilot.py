@@ -49,7 +49,7 @@ ACRO = (
     (9.3, 9.8, (720.0, 0.0, 0.0), -150.0),
 )
 CHOP = ((6.0, 6.3, (None, None, None), -250.0),)
-PUNCH = ((6.0, 6.3, (None, None, None), 600.0),)  # rotors past 480 Hz: the 1 kHz notch ceiling
+PUNCH = ((6.0, 6.4, (None, None, None), 710.0),)  # full throttle: rotors past 480 Hz, the 1 kHz notch ceiling
 ANGLE_STEPS = (
     (6.0, 6.6, (15.0, None, None), 0.0),
     (7.0, 7.6, (-15.0, None, None), 0.0),
