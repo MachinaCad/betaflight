@@ -1,9 +1,10 @@
 # Build and run environment for Machina's Betaflight SITL fork.
 #
-# Stage `run` is the image of Machina's probe P1c (spikes/cl_p01c_betaflight/Containerfile, unchanged):
-# it compiles the SITL target (gcc + make) and runs one SITL next to the Python harness
-# (MuJoCo + NumPy). Stage `test` adds clang for Betaflight's own unit tests (src/test, `make test`),
-# which build with clang, and pytest for the harness's own tests (machina/harness). Every run gets its own container started with `--network none`, so the
+# Stage `run` is the image of Machina's probe P1c (spikes/cl_p01c_betaflight/Containerfile,
+# unchanged): it compiles the SITL target (gcc + make) and runs one SITL next to the Python
+# harness (MuJoCo + NumPy). Stage `test` adds clang and its profile runtime for Betaflight's own
+# unit tests (src/test, `make test`, built with clang and coverage), and pytest for the harness's
+# tests (machina/harness). Every run gets its own container started with `--network none`, so the
 # SITL's UDP and TCP ports live on a private loopback.
 FROM docker.io/library/python:3.12-slim-bookworm AS run
 
@@ -18,7 +19,7 @@ WORKDIR /work
 FROM run AS test
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang \
+    && apt-get install -y --no-install-recommends clang libclang-rt-14-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir pytest==8.3.4
