@@ -806,6 +806,14 @@ void systemInit(void)
         exit(1);
     }
 
+#ifdef CONFIG_IN_FILE
+    if (configFilePath) {
+        // --config loads, saves and exits: no simulator links, so provisioning never takes the
+        // ports of an instance running beside it.
+        return;
+    }
+#endif
+
     ret = udpInit(&pwmLink, simulator_ip, PORT_PWM + portOffset, false);
     printf("[SITL] init PwmOut UDP link to gazebo %s:%d...%d\n", simulator_ip, PORT_PWM + portOffset, ret);
 
@@ -1245,7 +1253,9 @@ static void lockstepInjectErpm(void)
 // deliver them: each becomes the 12-bit count that the firmware's configured calibration (vbat_scale,
 // vbat_divider, vbat_multiplier, ibata_scale, ibata_offset) turns back into it, within one count, so
 // the firmware's own filters, cell-count detection and warnings run on it. A value outside the
-// converter's range saturates, as it would on the board.
+// converter's range saturates, as it would on the board. The firmware converts counts in integer
+// arithmetic (whole millivolts for the current sensor), so the fork picks the count whose reading
+// is nearest the value rather than the nearest count.
 static uint16_t virtualAdcCounts[ADC_SOURCE_COUNT];
 
 void adcInit(const struct adcConfig_s *config)
@@ -1258,17 +1268,58 @@ uint16_t adcGetValue(adcSource_e source)
     return (source >= 0 && source < ADC_SOURCE_COUNT) ? virtualAdcCounts[source] : 0;
 }
 
-static uint16_t adcCounts(double counts, bool *clamped)
+// The firmware's own conversions, in its integer arithmetic: voltage.c voltageAdcToVoltage() in
+// 0.01 V, and current.c currentMeterADCToCentiamps() in 0.01 A.
+static int32_t adcCentivolts(uint32_t counts, const voltageSensorADCConfig_t *v, uint32_t vrefMv)
 {
-    if (!(counts >= 0.0)) {  // also catches NaN
+    return (int32_t)((((uint32_t)counts * v->vbatscale * vrefMv / 10 + (0xFFF * 5)) / (0xFFF * v->vbatresdivval))
+                     / v->vbatresdivmultiplier);
+}
+
+static int32_t adcCentiamps(uint32_t counts, const currentSensorADCConfig_t *c, uint32_t vrefMv)
+{
+    const int32_t millivolts = (int32_t)(((uint32_t)counts * vrefMv) / 4096);
+    return c->scale ? (millivolts * 10000 / (int32_t)c->scale + (int32_t)c->offset) / 10 : 0;
+}
+
+// The count whose reading is nearest the target (0.01 V or 0.01 A), searched around the
+// continuous estimate, so the firmware reads the closest value its converter and integer
+// arithmetic can represent. A target outside the converter's range saturates.
+static uint16_t adcBestCounts(double estimate, double target, bool *clamped,
+                              int32_t (*reading)(uint32_t, const void *, uint32_t), const void *cfg, uint32_t vrefMv)
+{
+    if (!(estimate >= -0.5)) {  // also catches NaN
         *clamped = true;
         return 0;
     }
-    if (counts > 0xFFF) {
+    if (estimate > 0xFFF + 0.5) {
         *clamped = true;
         return 0xFFF;
     }
-    return (uint16_t)lrint(counts);
+    const long c0 = lrint(estimate);
+    long best = c0 < 0 ? 0 : (c0 > 0xFFF ? 0xFFF : c0);
+    double bestErr = fabs(reading((uint32_t)best, cfg, vrefMv) - target);
+    for (long c = c0 - 3; c <= c0 + 3; c++) {
+        if (c < 0 || c > 0xFFF) {
+            continue;
+        }
+        const double err = fabs(reading((uint32_t)c, cfg, vrefMv) - target);
+        if (err < bestErr) {
+            best = c;
+            bestErr = err;
+        }
+    }
+    return (uint16_t)best;
+}
+
+static int32_t voltageReading(uint32_t counts, const void *cfg, uint32_t vrefMv)
+{
+    return adcCentivolts(counts, cfg, vrefMv);
+}
+
+static int32_t currentReading(uint32_t counts, const void *cfg, uint32_t vrefMv)
+{
+    return adcCentiamps(counts, cfg, vrefMv);
 }
 
 static bool lockstepSetBattery(bool present, double volts, double amps)
@@ -1279,18 +1330,18 @@ static bool lockstepSetBattery(bool present, double volts, double amps)
         virtualAdcCounts[ADC_CURRENT] = 0;
         return false;
     }
-    const double vrefMv = getVrefMv();
-    // voltageAdcToVoltage(): 0.01 V = counts * vbatscale * vref / 10 / (0xFFF * vbatresdivval) / vbatresdivmultiplier
+    const uint32_t vrefMv = getVrefMv();
     const voltageSensorADCConfig_t *v = voltageSensorADCConfig(VOLTAGE_SENSOR_ADC_VBAT);
     if (v->vbatscale > 0) {
-        virtualAdcCounts[ADC_BATTERY] = adcCounts(volts * 100.0 * 0xFFF * v->vbatresdivval * v->vbatresdivmultiplier
-                                                  / (v->vbatscale * vrefMv / 10.0), &clamped);
+        const double estimate = volts * 100.0 * 0xFFF * v->vbatresdivval * v->vbatresdivmultiplier
+                                / (v->vbatscale * vrefMv / 10.0);
+        virtualAdcCounts[ADC_BATTERY] = adcBestCounts(estimate, volts * 100.0, &clamped, voltageReading, v, vrefMv);
     }
-    // currentMeterADCToCentiamps(): mA = counts * vref / 4096 * 10000 / scale + offset
     const currentSensorADCConfig_t *c = currentSensorADCConfig();
     if (c->scale != 0) {
         const double millivolts = (amps * 1000.0 - c->offset) * c->scale / 10000.0;
-        virtualAdcCounts[ADC_CURRENT] = adcCounts(millivolts * 4096.0 / vrefMv, &clamped);
+        virtualAdcCounts[ADC_CURRENT] = adcBestCounts(millivolts * 4096.0 / vrefMv, amps * 100.0, &clamped,
+                                                      currentReading, c, vrefMv);
     }
     return clamped;
 }
