@@ -152,6 +152,62 @@ TEST(SensorGyro, Update)
     EXPECT_NEAR(90 * gyroDevPtr->scale, gyro.gyroADC[Z], 1e-3);
 }
 
+// Machina fork: the virtual gyro at a board's rate (accgyro_virtual.c, sitl.c --gyro-rate)
+
+TEST(SensorGyro, VirtualRateDefaultIsTheStockOneKilohertz)
+{
+    pgResetAll();
+    gyroInit();
+    gyroSetTargetLooptime(1);
+    EXPECT_EQ(1000, virtualGyroSampleRateHz());
+    EXPECT_EQ(1000, gyro.sampleRateHz);
+    EXPECT_EQ(1000, gyro.accSampleRateHz);
+    EXPECT_EQ(GYRO_RATE_1_kHz, gyroDevPtr->gyroRateKHz);
+    EXPECT_EQ(1000u, gyro.sampleLooptime);
+    EXPECT_EQ(1000u, gyro.targetLooptime);
+}
+
+TEST(SensorGyro, VirtualRateFollowsTheBoard)
+{
+    // gyro Hz, the accelerometer Hz it pairs with, the rate enum, the loop time Betaflight derives
+    const struct {
+        uint16_t gyroHz;
+        uint16_t accHz;
+        gyroRateKHz_e rate;
+        uint32_t looptimeUs;
+    } boards[] = {
+        { 3200,  800, GYRO_RATE_3200_Hz, 312 },  // 1e6 / 3200 = 312.5, truncated as on hardware
+        { 6400, 1600, GYRO_RATE_6400_Hz, 156 },
+        { 6664,  833, GYRO_RATE_6664_Hz, 150 },
+        { 8000, 1000, GYRO_RATE_8_kHz,   125 },
+        { 9000, 1125, GYRO_RATE_9_kHz,   111 },
+    };
+    for (const auto &board : boards) {
+        EXPECT_TRUE(virtualGyroSetSampleRateHz(board.gyroHz));
+        pgResetAll();
+        gyroInit();
+        gyroSetTargetLooptime(1);
+        EXPECT_EQ(board.gyroHz, gyro.sampleRateHz);
+        EXPECT_EQ(board.accHz, gyro.accSampleRateHz);
+        EXPECT_EQ(board.rate, gyroDevPtr->gyroRateKHz);
+        EXPECT_EQ(board.looptimeUs, gyro.sampleLooptime);
+        EXPECT_EQ(board.looptimeUs, gyro.targetLooptime);
+        gyroSetTargetLooptime(2);  // pid_process_denom 2: the PID loop at half the gyro rate
+        EXPECT_EQ((uint32_t)(2 * 1e6f / board.gyroHz), gyro.targetLooptime);
+    }
+    EXPECT_TRUE(virtualGyroSetSampleRateHz(1000));
+}
+
+TEST(SensorGyro, VirtualRateRefusesOtherRates)
+{
+    EXPECT_TRUE(virtualGyroSetSampleRateHz(8000));
+    EXPECT_FALSE(virtualGyroSetSampleRateHz(4000));
+    EXPECT_FALSE(virtualGyroSetSampleRateHz(0));
+    EXPECT_FALSE(virtualGyroSetSampleRateHz(32000));
+    EXPECT_EQ(8000, virtualGyroSampleRateHz());
+    EXPECT_TRUE(virtualGyroSetSampleRateHz(1000));
+}
+
 // STUBS
 
 extern "C" {

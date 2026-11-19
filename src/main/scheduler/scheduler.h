@@ -279,4 +279,5 @@ float schedulerGetCycleTimeMultiplier(void);
 
 #if defined(SIMULATOR_BUILD)
 bool simulatorLockstepActive(void);
+bool simulatorLockstepGyroSampleReady(void);
 #endif

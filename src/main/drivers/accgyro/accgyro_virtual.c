@@ -41,6 +41,48 @@
 static int16_t virtualGyroADC[XYZ_AXIS_COUNT];
 gyroDev_t *virtualGyroDev;
 
+typedef struct virtualGyroRate_s {
+    uint16_t gyroHz;
+    uint16_t accHz;
+    gyroRateKHz_e rate;
+} virtualGyroRate_t;
+
+// The sample rates of Betaflight's gyro drivers, with the accelerometer rate each pairs with
+// (gyro_sync.c gyroSetSampleRate), and the stock virtual rate first.
+static const virtualGyroRate_t virtualGyroRates[] = {
+    { VIRTUAL_GYRO_SAMPLE_RATE_HZ, VIRTUAL_GYRO_SAMPLE_RATE_HZ, GYRO_RATE_1_kHz },  // stock SITL
+    { 3200,  800, GYRO_RATE_3200_Hz },  // BMI160, BMI270
+    { 6400, 1600, GYRO_RATE_6400_Hz },  // ICM-45686 and kin; BMI270 without its DLPF
+    { 6664,  833, GYRO_RATE_6664_Hz },  // LSM6DSO
+    { 8000, 1000, GYRO_RATE_8_kHz },    // MPU-6000, ICM-426xx and the other InvenSense parts
+    { 9000, 1125, GYRO_RATE_9_kHz },    // ICM-20649
+};
+
+static const virtualGyroRate_t *virtualGyroRate = &virtualGyroRates[0];
+
+bool virtualGyroSetSampleRateHz(uint16_t sampleRateHz)
+{
+    for (unsigned i = 0; i < ARRAYLEN(virtualGyroRates); i++) {
+        if (virtualGyroRates[i].gyroHz == sampleRateHz) {
+            virtualGyroRate = &virtualGyroRates[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+uint16_t virtualGyroSampleRateHz(void)
+{
+    return virtualGyroRate->gyroHz;
+}
+
+void virtualGyroApplySampleRate(gyroDev_t *gyro)
+{
+    gyro->gyroSampleRateHz = virtualGyroRate->gyroHz;
+    gyro->accSampleRateHz = virtualGyroRate->accHz;
+    gyro->gyroRateKHz = virtualGyroRate->rate;
+}
+
 static void virtualGyroInit(gyroDev_t *gyro)
 {
     virtualGyroDev = gyro;

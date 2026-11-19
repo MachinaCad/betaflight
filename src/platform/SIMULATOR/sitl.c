@@ -125,6 +125,13 @@ bool simulatorLockstepActive(void)
     return lockstepEnabled;
 }
 
+// The scheduler runs the realtime tasks when the virtual gyro holds a sample it has not read:
+// one per state packet (scheduler.c).
+bool simulatorLockstepGyroSampleReady(void)
+{
+    return virtualGyroDev && virtualGyroDev->dataReady;
+}
+
 static uint64_t lockstepMicros(void)
 {
     if (!lockstepStarted) {
@@ -285,6 +292,8 @@ int targetParseArgs(int argc, char * argv[])
 #endif
             printf("  --lockstep         Wait for each state packet; no wall clock\n");
             printf("  --port-offset <n>  Add n to every UDP port (9001-9004) and TCP port (5761-)\n");
+            printf("  --gyro-rate <Hz>   Lockstep: the board's gyro rate, one state packet per sample:\n"
+                   "                     1000 (default), 3200, 6400, 6664, 8000 or 9000\n");
             printf("  --dshot-detect-ms <ms>  The ESCs' DShot protocol detection after power-on,\n"
                    "                     which arming waits for (default 3000; 0: ready at once)\n");
             printf("  --gpx              Write GPS track to sitl_track.gpx\n");
@@ -303,6 +312,13 @@ int targetParseArgs(int argc, char * argv[])
             lockstepPasses = (unsigned)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--port-offset") == 0 && i + 1 < argc) {
             portOffset = (int)parseLongArg("--port-offset", argv[++i], 0, PORT_OFFSET_MAX);
+        } else if (strcmp(argv[i], "--gyro-rate") == 0 && i + 1 < argc) {
+            const char *value = argv[++i];
+            if (!virtualGyroSetSampleRateHz((uint16_t)parseLongArg("--gyro-rate", value, 1, 65535))) {
+                fprintf(stderr, "[SITL] --gyro-rate: %s Hz is not a rate Betaflight's gyro drivers sample at"
+                        " (1000, 3200, 6400, 6664, 8000, 9000)\n", value);
+                exit(1);
+            }
         } else if (strcmp(argv[i], "--dshot-detect-ms") == 0 && i + 1 < argc) {
             dshotSetProtocolDetectionDelayMs((int32_t)parseLongArg("--dshot-detect-ms", argv[++i], 0, 60000));
         } else if (strcmp(argv[i], "--gpx") == 0) {
@@ -325,6 +341,12 @@ int targetParseArgs(int argc, char * argv[])
     }
 #endif
 
+    if (!lockstepEnabled && virtualGyroSampleRateHz() != VIRTUAL_GYRO_SAMPLE_RATE_HZ) {
+        // Paced, the simulator sends state at its own rate: a faster virtual gyro only re-reads
+        // held samples (accgyro_virtual.h).
+        fprintf(stderr, "[SITL] --gyro-rate needs --lockstep\n");
+        exit(1);
+    }
     serTcpSetPortOffset((uint16_t)portOffset);
     printf("[SITL] The SITL will output to IP %s:%d (Gazebo) and %s:%d (RealFlightBridge)\n",
            simulator_ip, PORT_PWM + portOffset, simulator_ip, PORT_PWM_RAW + portOffset);

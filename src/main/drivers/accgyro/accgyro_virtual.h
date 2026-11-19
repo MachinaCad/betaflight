@@ -36,3 +36,12 @@ struct gyroDev_s;
 extern struct gyroDev_s *virtualGyroDev;
 bool virtualGyroDetect(struct gyroDev_s *gyro);
 void virtualGyroSet(struct gyroDev_s *gyro, int16_t x, int16_t y, int16_t z);
+
+// The virtual gyro's sample rate. VIRTUAL_GYRO_SAMPLE_RATE_HZ is the default; a lockstep simulator
+// that delivers one gyro sample per state packet sets the board's rate instead (Machina fork,
+// sitl.c --gyro-rate), so the loop, the filters and the RPM notch ceiling follow the board. Only
+// the rates Betaflight's gyro drivers sample at are accepted (gyro_sync.c): it returns false for
+// any other rate and keeps the current one.
+bool virtualGyroSetSampleRateHz(uint16_t sampleRateHz);
+uint16_t virtualGyroSampleRateHz(void);
+void virtualGyroApplySampleRate(struct gyroDev_s *gyro);

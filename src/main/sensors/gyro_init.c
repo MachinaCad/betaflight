@@ -300,9 +300,8 @@ void gyroInitSensor(gyroSensor_t *gyroSensor, const gyroDeviceConfig_t *config)
     // The targetLooptime gets set later based on the active sensor's gyroSampleRateHz and pid_process_denom
 #ifdef USE_VIRTUAL_GYRO
     if (gyroSensor->gyroDev.gyroHardware == GYRO_VIRTUAL) {
-        gyroSensor->gyroDev.gyroSampleRateHz = VIRTUAL_GYRO_SAMPLE_RATE_HZ;
-        gyroSensor->gyroDev.accSampleRateHz = VIRTUAL_GYRO_SAMPLE_RATE_HZ;
-        gyroSensor->gyroDev.gyroRateKHz = GYRO_RATE_1_kHz;
+        // VIRTUAL_GYRO_SAMPLE_RATE_HZ (1 kHz) unless the simulator set the board's rate
+        virtualGyroApplySampleRate(&gyroSensor->gyroDev);
     } else
 #endif
     {

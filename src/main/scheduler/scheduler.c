@@ -540,6 +540,18 @@ FAST_CODE void scheduler(void)
         nextTargetCycles = lastTargetCycles + desiredPeriodCycles;
         schedLoopRemainingCycles = cmpTimeCycles(nextTargetCycles, nowCycles);
 
+#if defined(SIMULATOR_BUILD)
+        if (simulatorLockstepActive()) {
+            // In lockstep each state packet carries one gyro sample, as a board's data-ready
+            // interrupt does: the realtime tasks run once per packet, at the packet's time, and
+            // never on a held sample, whatever the rate; between packets the other tasks get one
+            // gyro period. Virtual time is frozen within a packet, so a time test cannot do this
+            // when the sample period is not a whole number of microseconds (3.2, 6.4, 6.664 kHz).
+            schedLoopRemainingCycles = simulatorLockstepGyroSampleReady() ? 0 : desiredPeriodCycles;
+            nextTargetCycles = nowCycles + schedLoopRemainingCycles;
+        }
+#endif
+
         if (schedLoopRemainingCycles < -desiredPeriodCycles) {
             /* A task has so grossly overrun that at entire gyro cycle has been skipped
              * This is most likely to occur when connected to the configurator via USB as the serial
