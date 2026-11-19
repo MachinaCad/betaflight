@@ -88,6 +88,7 @@
 // injected as bidirectional DShot telemetry, so the RPM filter runs.
 #include "drivers/dshot.h"
 #include "drivers/dshot_command.h"
+#include "flight/mixer.h"
 #include "flight/rpm_filter.h"
 #include "sensors/gyro.h"
 
@@ -110,6 +111,63 @@ typedef struct {
     uint32_t armed;
 } lockstepReplyPacket_t;
 
+// Version 1 of the lockstep packets (Machina fork). Version 0 above, the spike's 216-byte packet,
+// stays accepted and answered as before. A version 1 datagram starts with LOCKSTEP_MAGIC, its
+// version and its size; the fork answers each packet with a reply of the same version.
+#define LOCKSTEP_MAGIC          0x3146424dU  // "MBF1" in little-endian byte order
+#define LOCKSTEP_VERSION_1      1
+#define LOCKSTEP_MOTORS         8
+#define LOCKSTEP_FLAG_RC_FRESH  (1U << 0)    // rc[] holds a new RC frame
+#define LOCKSTEP_FLAG_RC_LOST   (1U << 2)    // the receiver has lost the link: no frame reaches the firmware
+
+// Reply status bits. The three error bits latch for the rest of the run; the bridge treats any
+// of them as a failed attempt (D3: a gap or a repeat is an error).
+#define LOCKSTEP_STATUS_ARMED           (1U << 0)
+#define LOCKSTEP_STATUS_SEQUENCE_ERROR  (1U << 3)  // seq is not the previous one's + 1, or the first is not 0
+#define LOCKSTEP_STATUS_TIME_ERROR      (1U << 4)  // off its tick: t_ns != t0 + floor(seq * 1e9 / gyro rate)
+#define LOCKSTEP_STATUS_VERSION_ERROR   (1U << 5)  // another version than the run's first, or no state packet
+#define LOCKSTEP_STATUS_IMU_CLAMPED     (1U << 6)  // this packet: a rate or force beyond the virtual sensors' range
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint64_t seq;           // 0 for the first packet of a run, then + 1 per packet
+    int64_t tNs;            // the sample's tick in integer ns; fdm.timestamp is not read
+    fdm_packet fdm;
+    double electricalSpeed[LOCKSTEP_MOTORS];  // rad/s: each ESC's electrical angular speed, from its model
+    uint16_t rc[SIMULATOR_MAX_RC_CHANNELS];
+    uint32_t flags;         // LOCKSTEP_FLAG_*
+    uint32_t telemetryValid;  // bit i: ESC i answered this frame; otherwise the decoder counts an invalid frame
+} lockstepStateV1_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint64_t seq;           // echo of the state packet this reply answers
+    int64_t tNs;            // echo
+    float motor[LOCKSTEP_MOTORS];    // normalised DShot throttle, 0..1
+    float motorHz[LOCKSTEP_MOTORS];  // filtered motor frequency the RPM filter uses
+    float notchHz[LOCKSTEP_MOTORS];  // first-harmonic notch centre per motor
+    float gyro[3];          // gyro.gyroADC, deg/s
+    float gyroFiltered[3];
+    uint32_t armingDisableFlags;
+    uint32_t status;        // LOCKSTEP_STATUS_*
+    uint32_t packetErrors;  // packets with a sequence, time or version error so far
+    uint32_t motorCount;
+} lockstepReplyV1_t;
+
+STATIC_ASSERT(sizeof(lockstepStatePacket_t) == 216, lockstep_v0_state_is_216_bytes);
+STATIC_ASSERT(sizeof(lockstepStateV1_t) == 272, lockstep_v1_state_is_272_bytes);
+STATIC_ASSERT(sizeof(lockstepReplyV1_t) == 160, lockstep_v1_reply_is_160_bytes);
+
+typedef union {
+    lockstepStatePacket_t v0;
+    lockstepStateV1_t v1;
+    uint8_t raw[512];
+} lockstepDatagram_t;
+
 static bool lockstepEnabled = false;
 static bool lockstepStarted = false;
 static unsigned lockstepPasses = 16;
@@ -117,6 +175,14 @@ static uint64_t lockstepInitUs = 0;
 static uint64_t lockstepNowUs = 0;
 static int64_t lockstepOffsetUs = 0;
 static lockstepStatePacket_t lockstepState;
+static lockstepStateV1_t lockstepStateV1;
+static int lockstepVersion = -1;        // the version of the packet being answered
+static int lockstepRunVersion = -1;     // the version of the run's first packet
+static uint64_t lockstepNextSeq = 0;
+static int64_t lockstepT0Ns = 0;
+static uint32_t lockstepErrorBits = 0;  // latched LOCKSTEP_STATUS_*_ERROR bits
+static uint32_t lockstepPacketErrors = 0;
+static bool lockstepImuClamped = false;
 static float lockstepMotorValue[MAX_SUPPORTED_MOTORS];
 static void lockstepTick(void);
 
@@ -346,6 +412,9 @@ int targetParseArgs(int argc, char * argv[])
         // held samples (accgyro_virtual.h).
         fprintf(stderr, "[SITL] --gyro-rate needs --lockstep\n");
         exit(1);
+    }
+    if (lockstepEnabled) {
+        setvbuf(stdout, NULL, _IOLBF, 0);  // a run's log survives a kill, line by line
     }
     serTcpSetPortOffset((uint16_t)portOffset);
     printf("[SITL] The SITL will output to IP %s:%d (Gazebo) and %s:%d (RealFlightBridge)\n",
@@ -1114,13 +1183,18 @@ bool dshotPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig)
 }
 
 // Encode eRPM the way a bidirectional-DShot ESC does (GCR period, eeem mmmm mmmm) and
-// hand it to the stock decoder, which updateDshotTelemetry() runs in the filter task.
-static void lockstepInjectErpm(void)
+// hand it to the stock decoder, which updateDshotTelemetry() runs in the filter task. An ESC
+// that did not answer (its bit clear in validMask) leaves a frame the decoder rejects, so its
+// last value holds and the frame counts as invalid, as a frame with a bad checksum does.
+static void lockstepInjectTelemetry(const double erpm[], unsigned count, uint32_t validMask)
 {
-    for (int i = 0; i < 4 && i < MAX_SUPPORTED_MOTORS; i++) {
+    for (unsigned i = 0; i < count && i < MAX_SUPPORTED_MOTORS; i++) {
         uint16_t raw = 0x0fff;  // zero eRPM
-        if (lockstepState.erpm[i] > 1000.0) {
-            const uint32_t period = (uint32_t)llround(60e6 / lockstepState.erpm[i]);
+        if (!(validMask & (1U << i))) {
+            raw = 0;  // a zero period: dshot_decode_eRPM_telemetry_value() returns DSHOT_TELEMETRY_INVALID
+            dshotTelemetryState.invalidPacketCount++;
+        } else if (erpm[i] > 1000.0) {
+            const uint32_t period = (uint32_t)llround(60e6 / erpm[i]);
             unsigned e = 0;
             while ((period >> e) >= 512 && e < 7) {
                 e++;
@@ -1131,7 +1205,132 @@ static void lockstepInjectErpm(void)
         }
         dshotTelemetryState.motorState[i].rawValue = raw;
     }
+    dshotTelemetryState.readCount++;
     dshotTelemetryState.rawValueState = DSHOT_RAW_VALUE_STATE_NOT_PROCESSED;
+}
+
+static void lockstepInjectErpm(void)
+{
+    lockstepInjectTelemetry(lockstepState.erpm, 4, 0xf);
+}
+
+static void lockstepError(uint32_t bit, const char *what)
+{
+    lockstepErrorBits |= bit;
+    lockstepPacketErrors++;
+    printf("[SITL] lockstep error: %s\n", what);
+}
+
+// Version 1: check the sequence and the tick, then as version 0, with the electrical speeds of
+// the ESC models as telemetry.
+static void lockstepAcceptV1(void)
+{
+    const lockstepStateV1_t *st = &lockstepStateV1;
+    char what[160];
+    const uint64_t rateHz = virtualGyroSampleRateHz();
+    if (!lockstepStarted) {
+        lockstepT0Ns = st->tNs - (int64_t)(st->seq * 1000000000ULL / rateHz);
+    }
+    if (st->seq != lockstepNextSeq) {
+        snprintf(what, sizeof(what), "seq %llu, expected %llu",
+                 (unsigned long long)st->seq, (unsigned long long)lockstepNextSeq);
+        lockstepError(LOCKSTEP_STATUS_SEQUENCE_ERROR, what);
+    }
+    lockstepNextSeq = st->seq + 1;
+    const int64_t tickNs = lockstepT0Ns + (int64_t)(st->seq * 1000000000ULL / rateHz);
+    if (st->tNs != tickNs || st->tNs < 0) {
+        snprintf(what, sizeof(what), "seq %llu at %lld ns, its tick at %llu Hz is %lld ns",
+                 (unsigned long long)st->seq, (long long)st->tNs, (unsigned long long)rateHz, (long long)tickNs);
+        lockstepError(LOCKSTEP_STATUS_TIME_ERROR, what);
+    }
+    const int64_t simUs = (st->tNs < 0 ? 0 : st->tNs) / 1000;
+    if (!lockstepStarted) {
+        lockstepOffsetUs = (int64_t)lockstepInitUs - simUs;
+        lockstepStarted = true;
+    }
+    lockstepNowUs = (uint64_t)(simUs + lockstepOffsetUs);
+
+    fdm_packet fdm = st->fdm;
+    fdm.timestamp = (double)st->tNs * 1e-9;  // updateState() refuses a packet older than the last
+    const double gyroLimit = 32767.0 / (GYRO_SCALE * RAD2DEG);
+    const double accLimit = 32767.0 / ACC_SCALE;
+    lockstepImuClamped = false;
+    for (int a = 0; a < 3; a++) {
+        lockstepImuClamped |= fabs(fdm.imu_angular_velocity_rpy[a]) > gyroLimit;
+        lockstepImuClamped |= fabs(fdm.imu_linear_acceleration_xyz[a]) > accLimit;
+    }
+    updateState(&fdm);
+    if ((st->flags & LOCKSTEP_FLAG_RC_FRESH) && !(st->flags & LOCKSTEP_FLAG_RC_LOST)) {
+        rxUpdateUdpChannels(st->rc, SIMULATOR_MAX_RC_CHANNELS);
+    }
+    double erpm[LOCKSTEP_MOTORS];
+    for (int i = 0; i < LOCKSTEP_MOTORS; i++) {
+        erpm[i] = fabs(st->electricalSpeed[i]) * 60.0 / (2.0 * M_PI);
+    }
+    lockstepInjectTelemetry(erpm, LOCKSTEP_MOTORS, st->telemetryValid);
+}
+
+static void lockstepReplyV1(void)
+{
+    lockstepReplyV1_t r;
+    memset(&r, 0, sizeof(r));
+    r.magic = LOCKSTEP_MAGIC;
+    r.version = LOCKSTEP_VERSION_1;
+    r.size = sizeof(r);
+    r.seq = lockstepStateV1.seq;
+    r.tNs = lockstepStateV1.tNs;
+    for (int i = 0; i < LOCKSTEP_MOTORS && i < MAX_SUPPORTED_MOTORS; i++) {
+        r.motor[i] = lockstepMotorValue[i];
+        r.motorHz[i] = getMotorFrequencyHz(i);
+        r.notchHz[i] = rpmFilterGetNotchHz(i);
+    }
+    for (int a = 0; a < 3; a++) {
+        r.gyro[a] = gyro.gyroADC[a];
+        r.gyroFiltered[a] = gyro.gyroADCf[a];
+    }
+    r.armingDisableFlags = (uint32_t)getArmingDisableFlags();
+    r.status = lockstepErrorBits
+        | (ARMING_FLAG(ARMED) ? LOCKSTEP_STATUS_ARMED : 0)
+        | (lockstepImuClamped ? LOCKSTEP_STATUS_IMU_CLAMPED : 0);
+    r.packetErrors = lockstepPacketErrors;
+    r.motorCount = getMotorCount();
+    udpSend(&pwmLink, &r, sizeof(r));
+}
+
+// Wait for the next state packet, of either version; anything else is reported and dropped.
+static void lockstepReceive(void)
+{
+    static lockstepDatagram_t d;
+    while (true) {
+        const int n = udpRecv(&stateLink, &d, sizeof(d), 1000);
+        if (n < 0) {
+            continue;  // the simulator owns the clock: wait for it
+        }
+        int version = -1;
+        if (n == (int)sizeof(lockstepStatePacket_t)) {
+            version = 0;
+            lockstepState = d.v0;
+        } else if (n == (int)sizeof(lockstepStateV1_t) && d.v1.magic == LOCKSTEP_MAGIC
+                   && d.v1.version == LOCKSTEP_VERSION_1 && d.v1.size == sizeof(lockstepStateV1_t)) {
+            version = LOCKSTEP_VERSION_1;
+            lockstepStateV1 = d.v1;
+        }
+        if (version < 0) {
+            char what[96];
+            snprintf(what, sizeof(what), "dropped a %d-byte datagram that is no state packet", n);
+            lockstepError(LOCKSTEP_STATUS_VERSION_ERROR, what);
+            continue;
+        }
+        if (lockstepRunVersion < 0) {
+            lockstepRunVersion = version;
+        } else if (version != lockstepRunVersion) {
+            char what[96];
+            snprintf(what, sizeof(what), "a version %d packet in a version %d run", version, lockstepRunVersion);
+            lockstepError(LOCKSTEP_STATUS_VERSION_ERROR, what);
+        }
+        lockstepVersion = version;
+        return;
+    }
 }
 
 static void lockstepTick(void)
@@ -1142,6 +1341,10 @@ static void lockstepTick(void)
             return;
         }
         passes = 0;
+    }
+    if (lockstepStarted && lockstepVersion == LOCKSTEP_VERSION_1) {
+        lockstepReplyV1();
+    } else if (lockstepStarted) {
         lockstepReplyPacket_t r;
         memset(&r, 0, sizeof(r));
         r.timestamp = lockstepState.fdm.timestamp;
@@ -1158,8 +1361,10 @@ static void lockstepTick(void)
         r.armed = ARMING_FLAG(ARMED) ? 1 : 0;
         udpSend(&pwmLink, &r, sizeof(r));
     }
-    while (udpRecv(&stateLink, &lockstepState, sizeof(lockstepState), 1000) != (int)sizeof(lockstepState)) {
-        // the simulator owns the clock: wait for it
+    lockstepReceive();
+    if (lockstepVersion == LOCKSTEP_VERSION_1) {
+        lockstepAcceptV1();
+        return;
     }
     const int64_t simUs = llround(lockstepState.fdm.timestamp * 1e6);
     if (!lockstepStarted) {
