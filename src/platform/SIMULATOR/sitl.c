@@ -252,6 +252,24 @@ static void gpxTrackClose(void)
 #define PORT_PWM        9002    // Out
 #define PORT_STATE      9003    // In
 #define PORT_RC         9004    // In
+#define PORT_OFFSET_MAX 50000   // keeps 9004 + offset and the TCP ports below 65536
+
+// --port-offset adds one offset to every UDP link above and to the TCP serial ports
+// (5761 for UART1 and so on), so several instances can share one network namespace.
+static int portOffset = 0;
+
+// Parse an integer option value, or exit: a typo must never start a run with a default.
+static long parseLongArg(const char *name, const char *value, long min, long max)
+{
+    char *end = NULL;
+    errno = 0;
+    const long v = strtol(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || v < min || v > max) {
+        fprintf(stderr, "[SITL] %s: expected an integer from %ld to %ld, got '%s'\n", name, min, max, value);
+        exit(1);
+    }
+    return v;
+}
 
 int targetParseArgs(int argc, char * argv[])
 {
@@ -265,6 +283,7 @@ int targetParseArgs(int argc, char * argv[])
             printf("  --config <file>    Load CLI config file, save to EEPROM, and exit\n");
 #endif
             printf("  --lockstep         Wait for each state packet; no wall clock\n");
+            printf("  --port-offset <n>  Add n to every UDP port (9001-9004) and TCP port (5761-)\n");
             printf("  --gpx              Write GPS track to sitl_track.gpx\n");
             printf("  --help, -h         Show this help message\n");
             exit(0);
@@ -279,6 +298,8 @@ int targetParseArgs(int argc, char * argv[])
             lockstepEnabled = true;
         } else if (strcmp(argv[i], "--lockstep-passes") == 0 && i + 1 < argc) {
             lockstepPasses = (unsigned)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--port-offset") == 0 && i + 1 < argc) {
+            portOffset = (int)parseLongArg("--port-offset", argv[++i], 0, PORT_OFFSET_MAX);
         } else if (strcmp(argv[i], "--gpx") == 0) {
             gpxEnabled = true;
         } else {
@@ -299,8 +320,9 @@ int targetParseArgs(int argc, char * argv[])
     }
 #endif
 
+    serTcpSetPortOffset((uint16_t)portOffset);
     printf("[SITL] The SITL will output to IP %s:%d (Gazebo) and %s:%d (RealFlightBridge)\n",
-           simulator_ip, PORT_PWM, simulator_ip, PORT_PWM_RAW);
+           simulator_ip, PORT_PWM + portOffset, simulator_ip, PORT_PWM_RAW + portOffset);
     return 0;
 }
 
@@ -662,17 +684,25 @@ void systemInit(void)
         exit(1);
     }
 
-    ret = udpInit(&pwmLink, simulator_ip, PORT_PWM, false);
-    printf("[SITL] init PwmOut UDP link to gazebo %s:%d...%d\n", simulator_ip, PORT_PWM, ret);
+    ret = udpInit(&pwmLink, simulator_ip, PORT_PWM + portOffset, false);
+    printf("[SITL] init PwmOut UDP link to gazebo %s:%d...%d\n", simulator_ip, PORT_PWM + portOffset, ret);
 
-    ret = udpInit(&pwmRawLink, simulator_ip, PORT_PWM_RAW, false);
-    printf("[SITL] init PwmOut UDP link to RF9 %s:%d...%d\n", simulator_ip, PORT_PWM_RAW, ret);
+    ret = udpInit(&pwmRawLink, simulator_ip, PORT_PWM_RAW + portOffset, false);
+    printf("[SITL] init PwmOut UDP link to RF9 %s:%d...%d\n", simulator_ip, PORT_PWM_RAW + portOffset, ret);
 
-    ret = udpInit(&stateLink, NULL, PORT_STATE, true);
-    printf("[SITL] start UDP server @%d...%d\n", PORT_STATE, ret);
+    ret = udpInit(&stateLink, NULL, PORT_STATE + portOffset, true);
+    printf("[SITL] start UDP server @%d...%d\n", PORT_STATE + portOffset, ret);
+    if (ret != 0) {
+        fprintf(stderr, "[SITL] cannot bind UDP port %d: %s\n", PORT_STATE + portOffset, strerror(errno));
+        exit(1);
+    }
 
-    ret = udpInit(&rcLink, NULL, PORT_RC, true);
-    printf("[SITL] start UDP server for RC input @%d...%d\n", PORT_RC, ret);
+    ret = udpInit(&rcLink, NULL, PORT_RC + portOffset, true);
+    printf("[SITL] start UDP server for RC input @%d...%d\n", PORT_RC + portOffset, ret);
+    if (ret != 0) {
+        fprintf(stderr, "[SITL] cannot bind UDP port %d: %s\n", PORT_RC + portOffset, strerror(errno));
+        exit(1);
+    }
 
     if (lockstepEnabled) {
         return;  // the main loop receives state packets itself

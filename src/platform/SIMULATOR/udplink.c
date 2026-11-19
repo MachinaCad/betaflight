@@ -21,7 +21,11 @@ int udpInit(udpLink_t* link, const char* addr, int port, bool isServer)
         return -2;
     }
 
-    setsockopt(link->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)); // can multi-bind
+    if (!isServer) {
+        setsockopt(link->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    }
+    // A server binds its port exclusively: with SO_REUSEADDR two instances sharing a network
+    // namespace would both bind it and silently split its packets.
     fcntl(link->fd, F_SETFL, fcntl(link->fd, F_GETFL, 0) | O_NONBLOCK); // nonblock
 
     link->isServer = isServer;

@@ -42,6 +42,7 @@ typedef struct {
     uint8_t id;
 } tcpPort_t;
 
+void serTcpSetPortOffset(uint16_t offset);
 serialPort_t *serTcpOpen(serialPortIdentifier_e id, serialReceiveCallbackPtr rxCallback, void *rxCallbackData, uint32_t baudRate, portMode_e mode, portOptions_e options);
 
 // tcpPort API
