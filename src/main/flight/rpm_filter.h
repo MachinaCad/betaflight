@@ -28,3 +28,6 @@
 
 void rpmFilterInit(const rpmFilterConfig_t *config, const timeUs_t looptimeUs);
 void rpmFilterRun(float input[3]);
+#ifdef SIMULATOR_BUILD
+float rpmFilterGetNotchHz(int motorIndex);
+#endif

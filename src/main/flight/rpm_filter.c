@@ -104,6 +104,15 @@ void rpmFilterInit(const rpmFilterConfig_t *config, const timeUs_t looptimeUs)
     rpmFilter.notchUpdatesPerIteration = ceilf(numNotchesPerAxis / loopIterationsPerUpdate); // round to ceiling
 }
 
+#ifdef SIMULATOR_BUILD
+static float rpmNotchHz[MAX_SUPPORTED_MOTORS];
+
+float rpmFilterGetNotchHz(int motorIndex)
+{
+    return rpmNotchHz[motorIndex];
+}
+#endif
+
 static inline void rpmFilterUpdate(void)
 {
     if (!useDshotTelemetry || !rpmFilter.numHarmonics) {
@@ -119,6 +128,11 @@ static inline void rpmFilterUpdate(void)
         // Only bother updating notches which have an effect on filtered output
         if (rpmFilter.weights[rpmFilter.harmonicIndex] > 0.0f) {
             const float frequencyHz = constrainf((rpmFilter.harmonicIndex + 1) * getMotorFrequencyHz(rpmFilter.motorIndex), rpmFilter.minHz, rpmFilter.maxHz);
+#ifdef SIMULATOR_BUILD
+            if (rpmFilter.harmonicIndex == 0) {
+                rpmNotchHz[rpmFilter.motorIndex] = frequencyHz;
+            }
+#endif
             const float marginHz = frequencyHz - rpmFilter.minHz;
             float weight = 1.0f;
 
