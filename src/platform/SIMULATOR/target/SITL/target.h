@@ -273,5 +273,10 @@ const char *targetGetConfigFile(void);
 #define USE_DSHOT
 #define USE_DSHOT_TELEMETRY
 #define USE_RPM_FILTER
+
+// Machina fork: a virtual ADC (sitl.c) feeds the battery's voltage and current meters from the
+// lockstep packet, so the firmware's own ADC meter code runs. No internal channels (VREFINT, the
+// core temperature): the reference is the nominal 3.3 V.
+#define USE_ADC
 #undef USE_DSHOT_BITBANG
 #undef USE_DSHOT_TELEMETRY_STATS

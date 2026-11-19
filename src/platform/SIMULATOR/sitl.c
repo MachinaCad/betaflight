@@ -88,8 +88,14 @@
 // injected as bidirectional DShot telemetry, so the RPM filter runs.
 #include "drivers/dshot.h"
 #include "drivers/dshot_command.h"
+#include "drivers/adc.h"
+#include "flight/failsafe.h"
 #include "flight/mixer.h"
 #include "flight/rpm_filter.h"
+#include "sensors/adcinternal.h"
+#include "sensors/battery.h"
+#include "sensors/current.h"
+#include "sensors/voltage.h"
 #include "sensors/gyro.h"
 
 typedef struct {
@@ -118,15 +124,19 @@ typedef struct {
 #define LOCKSTEP_VERSION_1      1
 #define LOCKSTEP_MOTORS         8
 #define LOCKSTEP_FLAG_RC_FRESH  (1U << 0)    // rc[] holds a new RC frame
+#define LOCKSTEP_FLAG_BATTERY   (1U << 1)    // batteryVoltage and batteryCurrent hold the pack's state
 #define LOCKSTEP_FLAG_RC_LOST   (1U << 2)    // the receiver has lost the link: no frame reaches the firmware
 
 // Reply status bits. The three error bits latch for the rest of the run; the bridge treats any
 // of them as a failed attempt (D3: a gap or a repeat is an error).
 #define LOCKSTEP_STATUS_ARMED           (1U << 0)
+#define LOCKSTEP_STATUS_FAILSAFE        (1U << 1)  // failsafeIsActive()
+#define LOCKSTEP_STATUS_RX_RECEIVING    (1U << 2)  // isRxReceivingSignal()
 #define LOCKSTEP_STATUS_SEQUENCE_ERROR  (1U << 3)  // seq is not the previous one's + 1, or the first is not 0
 #define LOCKSTEP_STATUS_TIME_ERROR      (1U << 4)  // off its tick: t_ns != t0 + floor(seq * 1e9 / gyro rate)
 #define LOCKSTEP_STATUS_VERSION_ERROR   (1U << 5)  // another version than the run's first, or no state packet
 #define LOCKSTEP_STATUS_IMU_CLAMPED     (1U << 6)  // this packet: a rate or force beyond the virtual sensors' range
+#define LOCKSTEP_STATUS_BATTERY_CLAMPED (1U << 7)  // this packet: a voltage or current beyond the virtual ADC's range
 
 typedef struct {
     uint32_t magic;
@@ -136,6 +146,8 @@ typedef struct {
     int64_t tNs;            // the sample's tick in integer ns; fdm.timestamp is not read
     fdm_packet fdm;
     double electricalSpeed[LOCKSTEP_MOTORS];  // rad/s: each ESC's electrical angular speed, from its model
+    double batteryVoltage;  // V at the flight controller's battery input, with LOCKSTEP_FLAG_BATTERY
+    double batteryCurrent;  // A drawn from the pack, positive when discharging, with LOCKSTEP_FLAG_BATTERY
     uint16_t rc[SIMULATOR_MAX_RC_CHANNELS];
     uint32_t flags;         // LOCKSTEP_FLAG_*
     uint32_t telemetryValid;  // bit i: ESC i answered this frame; otherwise the decoder counts an invalid frame
@@ -156,11 +168,24 @@ typedef struct {
     uint32_t status;        // LOCKSTEP_STATUS_*
     uint32_t packetErrors;  // packets with a sequence, time or version error so far
     uint32_t motorCount;
+    // The battery and status extension: what the firmware makes of the pack, and its own state.
+    float attitude[3];      // degrees: Betaflight's attitude estimate, attitude.values / 10 (roll, pitch, yaw)
+    uint32_t flightModeFlags;  // Betaflight's flightModeFlags (fc/runtime_config.h: ANGLE_MODE, HORIZON_MODE, ...)
+    uint16_t batteryVoltage;   // 0.01 V: getBatteryVoltage(), the filtered value MSP reports
+    uint16_t batteryVoltageLatest;  // 0.01 V: getBatteryVoltageLatest(), unfiltered
+    int32_t amperage;       // 0.01 A: getAmperage(), the filtered value MSP reports
+    int32_t amperageLatest;  // 0.01 A: getAmperageLatest()
+    int32_t mAhDrawn;       // getMAhDrawn()
+    uint8_t failsafePhase;  // failsafePhase_e (flight/failsafe.h)
+    uint8_t batteryState;   // batteryState_e (sensors/battery.h)
+    uint8_t batteryCellCount;
+    uint8_t reserved0;
+    uint32_t reserved1;
 } lockstepReplyV1_t;
 
 STATIC_ASSERT(sizeof(lockstepStatePacket_t) == 216, lockstep_v0_state_is_216_bytes);
-STATIC_ASSERT(sizeof(lockstepStateV1_t) == 272, lockstep_v1_state_is_272_bytes);
-STATIC_ASSERT(sizeof(lockstepReplyV1_t) == 160, lockstep_v1_reply_is_160_bytes);
+STATIC_ASSERT(sizeof(lockstepStateV1_t) == 288, lockstep_v1_state_is_288_bytes);
+STATIC_ASSERT(sizeof(lockstepReplyV1_t) == 200, lockstep_v1_reply_is_200_bytes);
 
 typedef union {
     lockstepStatePacket_t v0;
@@ -183,6 +208,7 @@ static int64_t lockstepT0Ns = 0;
 static uint32_t lockstepErrorBits = 0;  // latched LOCKSTEP_STATUS_*_ERROR bits
 static uint32_t lockstepPacketErrors = 0;
 static bool lockstepImuClamped = false;
+static bool lockstepBatteryClamped = false;
 static float lockstepMotorValue[MAX_SUPPORTED_MOTORS];
 static void lockstepTick(void);
 
@@ -1214,6 +1240,61 @@ static void lockstepInjectErpm(void)
     lockstepInjectTelemetry(lockstepState.erpm, 4, 0xf);
 }
 
+// Virtual ADC. The battery voltage and current of a version 1 packet reach the firmware through its
+// own ADC meters (battery_meter = ADC, current_meter = ADC), as a board's divider and current sensor
+// deliver them: each becomes the 12-bit count that the firmware's configured calibration (vbat_scale,
+// vbat_divider, vbat_multiplier, ibata_scale, ibata_offset) turns back into it, within one count, so
+// the firmware's own filters, cell-count detection and warnings run on it. A value outside the
+// converter's range saturates, as it would on the board.
+static uint16_t virtualAdcCounts[ADC_SOURCE_COUNT];
+
+void adcInit(const struct adcConfig_s *config)
+{
+    UNUSED(config);
+}
+
+uint16_t adcGetValue(adcSource_e source)
+{
+    return (source >= 0 && source < ADC_SOURCE_COUNT) ? virtualAdcCounts[source] : 0;
+}
+
+static uint16_t adcCounts(double counts, bool *clamped)
+{
+    if (!(counts >= 0.0)) {  // also catches NaN
+        *clamped = true;
+        return 0;
+    }
+    if (counts > 0xFFF) {
+        *clamped = true;
+        return 0xFFF;
+    }
+    return (uint16_t)lrint(counts);
+}
+
+static bool lockstepSetBattery(bool present, double volts, double amps)
+{
+    bool clamped = false;
+    if (!present) {
+        virtualAdcCounts[ADC_BATTERY] = 0;
+        virtualAdcCounts[ADC_CURRENT] = 0;
+        return false;
+    }
+    const double vrefMv = getVrefMv();
+    // voltageAdcToVoltage(): 0.01 V = counts * vbatscale * vref / 10 / (0xFFF * vbatresdivval) / vbatresdivmultiplier
+    const voltageSensorADCConfig_t *v = voltageSensorADCConfig(VOLTAGE_SENSOR_ADC_VBAT);
+    if (v->vbatscale > 0) {
+        virtualAdcCounts[ADC_BATTERY] = adcCounts(volts * 100.0 * 0xFFF * v->vbatresdivval * v->vbatresdivmultiplier
+                                                  / (v->vbatscale * vrefMv / 10.0), &clamped);
+    }
+    // currentMeterADCToCentiamps(): mA = counts * vref / 4096 * 10000 / scale + offset
+    const currentSensorADCConfig_t *c = currentSensorADCConfig();
+    if (c->scale != 0) {
+        const double millivolts = (amps * 1000.0 - c->offset) * c->scale / 10000.0;
+        virtualAdcCounts[ADC_CURRENT] = adcCounts(millivolts * 4096.0 / vrefMv, &clamped);
+    }
+    return clamped;
+}
+
 static void lockstepError(uint32_t bit, const char *what)
 {
     lockstepErrorBits |= bit;
@@ -1260,6 +1341,7 @@ static void lockstepAcceptV1(void)
         lockstepImuClamped |= fabs(fdm.imu_linear_acceleration_xyz[a]) > accLimit;
     }
     updateState(&fdm);
+    lockstepBatteryClamped = lockstepSetBattery(st->flags & LOCKSTEP_FLAG_BATTERY, st->batteryVoltage, st->batteryCurrent);
     if ((st->flags & LOCKSTEP_FLAG_RC_FRESH) && !(st->flags & LOCKSTEP_FLAG_RC_LOST)) {
         rxUpdateUdpChannels(st->rc, SIMULATOR_MAX_RC_CHANNELS);
     }
@@ -1291,9 +1373,24 @@ static void lockstepReplyV1(void)
     r.armingDisableFlags = (uint32_t)getArmingDisableFlags();
     r.status = lockstepErrorBits
         | (ARMING_FLAG(ARMED) ? LOCKSTEP_STATUS_ARMED : 0)
-        | (lockstepImuClamped ? LOCKSTEP_STATUS_IMU_CLAMPED : 0);
+        | (failsafeIsActive() ? LOCKSTEP_STATUS_FAILSAFE : 0)
+        | (isRxReceivingSignal() ? LOCKSTEP_STATUS_RX_RECEIVING : 0)
+        | (lockstepImuClamped ? LOCKSTEP_STATUS_IMU_CLAMPED : 0)
+        | (lockstepBatteryClamped ? LOCKSTEP_STATUS_BATTERY_CLAMPED : 0);
     r.packetErrors = lockstepPacketErrors;
     r.motorCount = getMotorCount();
+    r.attitude[0] = attitude.values.roll / 10.0f;
+    r.attitude[1] = attitude.values.pitch / 10.0f;
+    r.attitude[2] = attitude.values.yaw / 10.0f;
+    r.flightModeFlags = flightModeFlags;
+    r.batteryVoltage = getBatteryVoltage();
+    r.batteryVoltageLatest = getBatteryVoltageLatest();
+    r.amperage = getAmperage();
+    r.amperageLatest = getAmperageLatest();
+    r.mAhDrawn = getMAhDrawn();
+    r.failsafePhase = (uint8_t)failsafePhase();
+    r.batteryState = (uint8_t)getBatteryState();
+    r.batteryCellCount = getBatteryCellCount();
     udpSend(&pwmLink, &r, sizeof(r));
 }
 
