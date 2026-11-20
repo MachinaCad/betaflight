@@ -1400,7 +1400,8 @@ static void lockstepAcceptV1(void)
     for (int i = 0; i < LOCKSTEP_MOTORS; i++) {
         erpm[i] = fabs(st->electricalSpeed[i]) * 60.0 / (2.0 * M_PI);
     }
-    lockstepInjectTelemetry(erpm, LOCKSTEP_MOTORS, st->telemetryValid);
+    // only the mixer's motors have ESCs: slots past them are ignored, not counted as silent ESCs
+    lockstepInjectTelemetry(erpm, MIN(LOCKSTEP_MOTORS, getMotorCount()), st->telemetryValid);
 }
 
 static void lockstepReplyV1(void)
