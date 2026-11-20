@@ -153,3 +153,9 @@ float getMotorOutputHigh(void);
 #ifdef USE_WING
 float getMotorOutputRms(void);
 #endif
+
+#ifdef USE_SIMULATOR_MIXER_INPUT
+// The mixer's input on Betaflight's body axes (FLU): constrainf(pidData[axis].Sum, -limit, limit)
+// / PID_MIXER_SCALING, yaw before the props-in reversal.
+extern float mixerInputFlu[3];
+#endif

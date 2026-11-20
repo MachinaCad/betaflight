@@ -120,6 +120,9 @@ void currentMeterReset(currentMeter_t *meter);
 
 void currentMeterADCInit(void);
 void currentMeterADCRefresh(int32_t lastUpdateAt);
+#ifdef USE_SIMULATOR_BATTERY
+extern int32_t simulatorBatteryCurrentCa;
+#endif
 void currentMeterADCRead(currentMeter_t *meter);
 
 void currentMeterVirtualInit(void);

@@ -111,6 +111,10 @@ void voltageMeterGenericInit(void);
 
 void voltageMeterADCInit(void);
 void voltageMeterADCRefresh(void);
+#ifdef USE_SIMULATOR_BATTERY
+extern uint16_t simulatorBatteryVoltageCv;
+extern bool simulatorBatteryDirect;
+#endif
 void voltageMeterADCRead(voltageSensorADC_e adcChannel, voltageMeter_t *voltageMeter);
 
 void voltageMeterESCInit(void);

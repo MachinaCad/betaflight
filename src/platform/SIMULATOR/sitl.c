@@ -97,6 +97,13 @@
 #include "sensors/current.h"
 #include "sensors/voltage.h"
 #include "sensors/gyro.h"
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include "common/utils.h"
+#include "flight/pid.h"
+#include "msp/msp.h"
+#include "sensors/acceleration.h"
 
 typedef struct {
     fdm_packet fdm;
@@ -187,6 +194,73 @@ STATIC_ASSERT(sizeof(lockstepStatePacket_t) == 216, lockstep_v0_state_is_216_byt
 STATIC_ASSERT(sizeof(lockstepStateV1_t) == 288, lockstep_v1_state_is_288_bytes);
 STATIC_ASSERT(sizeof(lockstepReplyV1_t) == 200, lockstep_v1_reply_is_200_bytes);
 
+// The bridge's extension (w1-s7-betaflight-bridge: Machina's plugins/core_autopilot/betaflight,
+// patches/0002-machina-extension.patch), accepted beside version 1 so that the merged bridge runs
+// on this fork unchanged: a version 0 packet followed by an "MBXT" block of version 1, told apart
+// by size (216 + 92 bytes in, 88 + 284 out). In: a sequence number the reply echoes (not checked:
+// the bridge's guard checks it), the pack's voltage and current, C2's attitude quaternion, an MSP
+// request. Out: the firmware's arming, mode, failsafe and battery state, its attitude estimate,
+// accelerometer, setpoints, PID sums, the mixer's input and the MSP response. With it the battery
+// meters take the pack's voltage and current as their samples, unfiltered, from the packet that
+// changes them on (the bridge's form); version 1 reads them through the virtual ADC instead.
+#define MACHINA_EXT_VERSION 1
+#define MACHINA_EXT_BATTERY 1      // batteryV and batteryA are the pack's
+#define MACHINA_EXT_C2_ATTITUDE 2  // the quaternion is C2's FLU->ENU, not the Gazebo plugin's
+#define MACHINA_EXT_MSP 4          // run mspCmd through the firmware's MSP handler
+
+typedef struct {
+    char magic[4];  // "MBXT"
+    uint16_t version;
+    uint16_t size;
+    uint32_t seq;
+    uint32_t flags;
+    float batteryV;
+    float batteryA;
+    uint16_t mspCmd;
+    uint16_t mspLen;
+    uint8_t mspPayload[64];
+} machinaStateExt_t;
+
+typedef struct {
+    char magic[4];
+    uint16_t version;
+    uint16_t size;
+    uint32_t seq;  // echo of the state block's
+    uint32_t armingFlags;
+    uint32_t flightModeFlags;
+    uint32_t failsafePhase;
+    uint32_t rxFlags;  // bit 0 receiving, bit 1 failsafe active
+    uint32_t batteryState;
+    uint32_t cellCount;
+    uint32_t vbatCv;
+    uint32_t vbatLatestCv;
+    int32_t amperageCa;
+    int32_t amperageLatestCa;
+    int32_t mahDrawn;
+    float q[4];  // imu attitude, FLU body to NWU world
+    int16_t attitude[3];  // decidegrees
+    int16_t pad0;
+    float accADC[3];
+    float acc1G;
+    float setpoint[3];  // deg/s
+    float pidSum[3];  // native diagnostics: pidData[].Sum, unconstrained
+    float mixerInput[3];  // the mixer's input, FLU, normalised (mixerInputFlu)
+    float rcCommand[4];
+    int16_t mspCmd;
+    int16_t mspResult;
+    uint16_t mspLen;
+    uint16_t pad1;
+    uint8_t mspData[128];
+} machinaReplyExt_t;
+
+#define LOCKSTEP_V0_EXT_SIZE (sizeof(lockstepStatePacket_t) + sizeof(machinaStateExt_t))
+
+STATIC_ASSERT(sizeof(fdm_packet) == 144, fdm_packet_is_144_bytes);
+STATIC_ASSERT(sizeof(machinaStateExt_t) == 92, machina_state_ext_is_92_bytes);
+STATIC_ASSERT(sizeof(machinaReplyExt_t) == 284, machina_reply_ext_is_284_bytes);
+STATIC_ASSERT(LOCKSTEP_V0_EXT_SIZE == 308, lockstep_v0_ext_state_is_308_bytes);
+STATIC_ASSERT(sizeof(lockstepReplyPacket_t) == 88, lockstep_v0_reply_is_88_bytes);
+
 typedef union {
     lockstepStatePacket_t v0;
     lockstepStateV1_t v1;
@@ -209,6 +283,12 @@ static uint32_t lockstepErrorBits = 0;  // latched LOCKSTEP_STATUS_*_ERROR bits
 static uint32_t lockstepPacketErrors = 0;
 static bool lockstepImuClamped = false;
 static bool lockstepBatteryClamped = false;
+static const char *lockstepSocketPath = NULL;  // --lockstep-socket: AF_UNIX SOCK_SEQPACKET, not UDP
+static int lockstepSocket = -1;
+static bool lockstepHasExt = false;       // this packet carries the bridge's MBXT block
+static bool lockstepC2Attitude = false;   // this packet's quaternion is C2's (MACHINA_EXT_C2_ATTITUDE)
+static machinaStateExt_t lockstepExt;
+float mixerInputFlu[3];
 static float lockstepMotorValue[MAX_SUPPORTED_MOTORS];
 static void lockstepTick(void);
 
@@ -383,6 +463,7 @@ int targetParseArgs(int argc, char * argv[])
             printf("  --config <file>    Load CLI config file, save to EEPROM, and exit\n");
 #endif
             printf("  --lockstep         Wait for each state packet; no wall clock\n");
+            printf("  --lockstep-socket <path>  Lockstep over an AF_UNIX seqpacket socket instead of UDP\n");
             printf("  --port-offset <n>  Add n to every UDP port (9001-9004) and TCP port (5761-)\n");
             printf("  --gyro-rate <Hz>   Lockstep: the board's gyro rate, one state packet per sample:\n"
                    "                     1000 (default), 3200, 6400, 6664, 8000 or 9000\n");
@@ -402,6 +483,8 @@ int targetParseArgs(int argc, char * argv[])
             lockstepEnabled = true;
         } else if (strcmp(argv[i], "--lockstep-passes") == 0 && i + 1 < argc) {
             lockstepPasses = (unsigned)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--lockstep-socket") == 0 && i + 1 < argc) {
+            lockstepSocketPath = argv[++i];
         } else if (strcmp(argv[i], "--port-offset") == 0 && i + 1 < argc) {
             portOffset = (int)parseLongArg("--port-offset", argv[++i], 0, PORT_OFFSET_MAX);
         } else if (strcmp(argv[i], "--gyro-rate") == 0 && i + 1 < argc) {
@@ -437,6 +520,10 @@ int targetParseArgs(int argc, char * argv[])
         // Paced, the simulator sends state at its own rate: a faster virtual gyro only re-reads
         // held samples (accgyro_virtual.h).
         fprintf(stderr, "[SITL] --gyro-rate needs --lockstep\n");
+        exit(1);
+    }
+    if (!lockstepEnabled && lockstepSocketPath) {
+        fprintf(stderr, "[SITL] --lockstep-socket needs --lockstep\n");
         exit(1);
     }
     if (lockstepEnabled) {
@@ -523,30 +610,45 @@ static void updateState(const fdm_packet* pkt)
     // Reconstruct the body-to-world (NWU) attitude quaternion from the packet.
     // Consumed by the direct-attitude path and by the virtual mag feed, which
     // must use the same rotation or mag fusion fights the fed attitude.
+    float attQw, attQx, attQy, attQz;
+    if (lockstepC2Attitude) {
+        // Machina's bridge (MBXT): C2's FLU->ENU quaternion; Betaflight's world is NWU, Rz(-90 deg)
+        // of ENU
+        static const float h = 0.70710678f;
+        const float w = pkt->imu_orientation_quat[0];
+        const float qx = pkt->imu_orientation_quat[1];
+        const float qy = pkt->imu_orientation_quat[2];
+        const float qz = pkt->imu_orientation_quat[3];
+        attQw = h * (w + qz);
+        attQx = h * (qx + qy);
+        attQy = h * (qy - qx);
+        attQz = h * (qz - w);
+    } else {
 #if ENABLE_GAZEBO_BRIDGE
-    // The Gazebo BetaflightPlugin sends the quaternion conjugated by Rx(π)
-    // (q_plugin = Rx(π) * M * Rx(π), with M the FLU-body to ENU-world
-    // attitude). Undo the conjugation (negate qy/qz), then rotate the world
-    // frame by Rz(π/2) (ENU -> NWU): q = Rz(π/2) * Rx(π) * q_plugin * Rx(π).
-    // FLU body equals Betaflight's internal NWU body, so the result is the
-    // proper body-to-world rotation - the Euler display and every rMat
-    // vector consumer (position estimator, mag fusion) agree at any heading.
-    const float pktQw = pkt->imu_orientation_quat[0];
-    const float pktQx = pkt->imu_orientation_quat[1];
-    const float pktQy = -pkt->imu_orientation_quat[2];
-    const float pktQz = -pkt->imu_orientation_quat[3];
-    static const float k = 0.70710678f; // cos(π/4) = sin(π/4) = √2/2
-    const float attQw = k * (pktQw - pktQz);
-    const float attQx = k * (pktQx - pktQy);
-    const float attQy = k * (pktQy + pktQx);
-    const float attQz = k * (pktQz + pktQw);
+        // The Gazebo BetaflightPlugin sends the quaternion conjugated by Rx(π)
+        // (q_plugin = Rx(π) * M * Rx(π), with M the FLU-body to ENU-world
+        // attitude). Undo the conjugation (negate qy/qz), then rotate the world
+        // frame by Rz(π/2) (ENU -> NWU): q = Rz(π/2) * Rx(π) * q_plugin * Rx(π).
+        // FLU body equals Betaflight's internal NWU body, so the result is the
+        // proper body-to-world rotation - the Euler display and every rMat
+        // vector consumer (position estimator, mag fusion) agree at any heading.
+        const float pktQw = pkt->imu_orientation_quat[0];
+        const float pktQx = pkt->imu_orientation_quat[1];
+        const float pktQy = -pkt->imu_orientation_quat[2];
+        const float pktQz = -pkt->imu_orientation_quat[3];
+        static const float k = 0.70710678f; // cos(π/4) = sin(π/4) = √2/2
+        attQw = k * (pktQw - pktQz);
+        attQx = k * (pktQx - pktQy);
+        attQy = k * (pktQy + pktQx);
+        attQz = k * (pktQz + pktQw);
 #else
-    // Legacy bridges send the body-to-world quaternion directly
-    const float attQw = pkt->imu_orientation_quat[0];
-    const float attQx = pkt->imu_orientation_quat[1];
-    const float attQy = pkt->imu_orientation_quat[2];
-    const float attQz = pkt->imu_orientation_quat[3];
+        // Legacy bridges send the body-to-world quaternion directly
+        attQw = pkt->imu_orientation_quat[0];
+        attQx = pkt->imu_orientation_quat[1];
+        attQy = pkt->imu_orientation_quat[2];
+        attQz = pkt->imu_orientation_quat[3];
 #endif
+    }
 
 #if defined(USE_VIRTUAL_MAG)
     {
@@ -1404,6 +1506,63 @@ static void lockstepAcceptV1(void)
     lockstepInjectTelemetry(erpm, MIN(LOCKSTEP_MOTORS, getMotorCount()), st->telemetryValid);
 }
 
+// The lockstep transport: UDP (state in on 9003, replies out to 9002, both moved by --port-offset),
+// or, with --lockstep-socket, one AF_UNIX SOCK_SEQPACKET connection the firmware accepts on its
+// first receive (the bridge's container needs no network). On the socket a closed peer ends the
+// run (exit 0) and a datagram that is no state packet is refused (exit 2), as the bridge expects.
+static int lockstepSocketAccept(void)
+{
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(lockstepSocketPath) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "[SITL] lockstep socket path too long: %s\n", lockstepSocketPath);
+        exit(1);
+    }
+    strncpy(addr.sun_path, lockstepSocketPath, sizeof(addr.sun_path) - 1);
+    unlink(lockstepSocketPath);
+    const int s = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (s < 0 || bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(s, 1) < 0) {
+        perror("[SITL] lockstep socket");
+        exit(1);
+    }
+    printf("[SITL] lockstep socket %s\n", lockstepSocketPath);
+    fflush(stdout);
+    const int c = accept(s, NULL, NULL);
+    if (c < 0) {
+        perror("[SITL] lockstep accept");
+        exit(1);
+    }
+    close(s);
+    return c;
+}
+
+static void lockstepSend(const void *data, size_t len)
+{
+    if (!lockstepSocketPath) {
+        udpSend(&pwmLink, data, len);
+    } else if (send(lockstepSocket, data, len, MSG_NOSIGNAL) != (ssize_t)len) {
+        printf("[SITL] the bridge has gone\n");
+        exit(0);
+    }
+}
+
+static int lockstepRecv(void *buf, size_t size)
+{
+    if (!lockstepSocketPath) {
+        return udpRecv(&stateLink, buf, size, 1000);
+    }
+    if (lockstepSocket < 0) {
+        lockstepSocket = lockstepSocketAccept();
+    }
+    const ssize_t n = recv(lockstepSocket, buf, size, 0);
+    if (n <= 0) {
+        printf("[SITL] the bridge closed the lockstep socket\n");
+        exit(0);
+    }
+    return (int)n;
+}
+
 static void lockstepReplyV1(void)
 {
     lockstepReplyV1_t r;
@@ -1443,15 +1602,97 @@ static void lockstepReplyV1(void)
     r.failsafePhase = (uint8_t)failsafePhase();
     r.batteryState = (uint8_t)getBatteryState();
     r.batteryCellCount = getBatteryCellCount();
-    udpSend(&pwmLink, &r, sizeof(r));
+    lockstepSend(&r, sizeof(r));
 }
 
-// Wait for the next state packet, of either version; anything else is reported and dropped.
+// The bridge's extension (MBXT): one MSP request through the firmware's own handler.
+static void lockstepMsp(machinaReplyExt_t *e)
+{
+    static bool allocated = false;
+    static mspDescriptor_t descriptor;
+    if (!allocated) {
+        descriptor = mspDescriptorAlloc();
+        allocated = true;
+    }
+    static uint8_t in[sizeof(lockstepExt.mspPayload)];
+    static uint8_t out[512];
+    const size_t inLen = lockstepExt.mspLen < sizeof(in) ? lockstepExt.mspLen : sizeof(in);
+    memcpy(in, lockstepExt.mspPayload, inLen);
+    mspPacket_t cmd = { .buf = { .ptr = in, .end = in + inLen }, .cmd = (int16_t)lockstepExt.mspCmd, .result = 0, .flags = 0, .direction = 0 };
+    mspPacket_t reply = { .buf = { .ptr = out, .end = out + sizeof(out) }, .cmd = -1, .result = 0, .flags = 0, .direction = 0 };
+    mspPostProcessFnPtr post = NULL;
+    const mspResult_e result = mspFcProcessCommand(descriptor, &cmd, &reply, &post);
+    const size_t n = (size_t)(reply.buf.ptr - out);
+    e->mspCmd = (int16_t)lockstepExt.mspCmd;
+    e->mspResult = (int16_t)result;
+    e->mspLen = (uint16_t)(n < sizeof(e->mspData) ? n : sizeof(e->mspData));
+    memcpy(e->mspData, out, e->mspLen);
+}
+
+// The bridge's extension (MBXT): the firmware's own state after the step.
+static void lockstepFillExt(machinaReplyExt_t *e)
+{
+    memset(e, 0, sizeof(*e));
+    memcpy(e->magic, "MBXT", 4);
+    e->version = MACHINA_EXT_VERSION;
+    e->size = sizeof(*e);
+    e->seq = lockstepExt.seq;
+    e->armingFlags = armingFlags;
+    e->flightModeFlags = flightModeFlags;
+    e->failsafePhase = (uint32_t)failsafePhase();
+    e->rxFlags = (isRxReceivingSignal() ? 1u : 0u) | (failsafeIsActive() ? 2u : 0u);
+    e->batteryState = (uint32_t)getBatteryState();
+    e->cellCount = getBatteryCellCount();
+    e->vbatCv = getBatteryVoltage();
+    e->vbatLatestCv = getBatteryVoltageLatest();
+    e->amperageCa = getAmperage();
+    e->amperageLatestCa = getAmperageLatest();
+    e->mahDrawn = getMAhDrawn();
+    quaternion_t q;
+    getQuaternion(&q);
+    e->q[0] = q.w;
+    e->q[1] = q.x;
+    e->q[2] = q.y;
+    e->q[3] = q.z;
+    for (int a = 0; a < 3; a++) {
+        e->attitude[a] = attitude.raw[a];
+        e->accADC[a] = acc.accADC.v[a];
+        e->setpoint[a] = getSetpointRate(a);
+        e->pidSum[a] = pidData[a].Sum;
+        e->mixerInput[a] = mixerInputFlu[a];
+    }
+    e->acc1G = acc.dev.acc_1G;
+    for (int a = 0; a < 4; a++) {
+        e->rcCommand[a] = rcCommand[a];
+    }
+    if (lockstepExt.flags & MACHINA_EXT_MSP) {
+        lockstepMsp(e);
+    }
+}
+
+// The bridge's extension (MBXT): a change of the pack's voltage or current is the board's sample
+// from this packet on; the battery tasks run at 50 Hz, so the meters are refreshed now rather than
+// up to 20 ms later.
+static void lockstepInjectBattery(void)
+{
+    const long cv = lrintf(lockstepExt.batteryV * 100.0f);
+    const uint16_t voltage = (uint16_t)(cv < 0 ? 0 : (cv > 65535 ? 65535 : cv));
+    const int32_t current = (int32_t)lrintf(lockstepExt.batteryA * 100.0f);
+    if (voltage != simulatorBatteryVoltageCv || current != simulatorBatteryCurrentCa) {
+        simulatorBatteryVoltageCv = voltage;
+        simulatorBatteryCurrentCa = current;
+        batteryUpdateVoltage(micros());
+        batteryUpdateCurrentMeter(micros());
+    }
+}
+
+// Wait for the next state packet: version 0 (alone, or with the bridge's MBXT block) or version 1.
+// Anything else is reported and dropped on UDP, and refused on the bridge's socket.
 static void lockstepReceive(void)
 {
     static lockstepDatagram_t d;
     while (true) {
-        const int n = udpRecv(&stateLink, &d, sizeof(d), 1000);
+        const int n = lockstepRecv(&d, sizeof(d));
         if (n < 0) {
             continue;  // the simulator owns the clock: wait for it
         }
@@ -1459,12 +1700,27 @@ static void lockstepReceive(void)
         if (n == (int)sizeof(lockstepStatePacket_t)) {
             version = 0;
             lockstepState = d.v0;
+            lockstepHasExt = false;
+        } else if (n == (int)LOCKSTEP_V0_EXT_SIZE) {
+            machinaStateExt_t ext;
+            memcpy(&ext, d.raw + sizeof(lockstepStatePacket_t), sizeof(ext));
+            if (memcmp(ext.magic, "MBXT", 4) == 0 && ext.version == MACHINA_EXT_VERSION && ext.size == sizeof(ext)) {
+                version = 0;
+                lockstepState = d.v0;
+                lockstepExt = ext;
+                lockstepHasExt = true;
+            }
         } else if (n == (int)sizeof(lockstepStateV1_t) && d.v1.magic == LOCKSTEP_MAGIC
                    && d.v1.version == LOCKSTEP_VERSION_1 && d.v1.size == sizeof(lockstepStateV1_t)) {
             version = LOCKSTEP_VERSION_1;
             lockstepStateV1 = d.v1;
+            lockstepHasExt = false;
         }
         if (version < 0) {
+            if (lockstepSocketPath) {
+                fprintf(stderr, "[SITL] refused a state packet of %d bytes\n", n);
+                exit(2);
+            }
             char what[96];
             snprintf(what, sizeof(what), "dropped a %d-byte datagram that is no state packet", n);
             lockstepError(LOCKSTEP_STATUS_VERSION_ERROR, what);
@@ -1508,10 +1764,20 @@ static void lockstepTick(void)
         }
         r.armingDisableFlags = (uint32_t)getArmingDisableFlags();
         r.armed = ARMING_FLAG(ARMED) ? 1 : 0;
-        udpSend(&pwmLink, &r, sizeof(r));
+        static uint8_t out[sizeof(lockstepReplyPacket_t) + sizeof(machinaReplyExt_t)];
+        memcpy(out, &r, sizeof(r));
+        size_t len = sizeof(r);
+        if (lockstepHasExt) {
+            machinaReplyExt_t e;
+            lockstepFillExt(&e);
+            memcpy(out + len, &e, sizeof(e));
+            len += sizeof(e);
+        }
+        lockstepSend(out, len);
     }
     lockstepReceive();
     if (lockstepVersion == LOCKSTEP_VERSION_1) {
+        lockstepC2Attitude = false;
         lockstepAcceptV1();
         return;
     }
@@ -1521,11 +1787,18 @@ static void lockstepTick(void)
         lockstepStarted = true;
     }
     lockstepNowUs = (uint64_t)(simUs + lockstepOffsetUs);
+    lockstepC2Attitude = lockstepHasExt && (lockstepExt.flags & MACHINA_EXT_C2_ATTITUDE);
+    if (lockstepHasExt) {
+        simulatorBatteryDirect = true;  // the bridge's form: the pack's samples, not the virtual ADC's
+    }
     updateState(&lockstepState.fdm);
     if (lockstepState.flags & 1) {
         rxUpdateUdpChannels(lockstepState.rc, SIMULATOR_MAX_RC_CHANNELS);
     }
     lockstepInjectErpm();
+    if (lockstepHasExt && (lockstepExt.flags & MACHINA_EXT_BATTERY)) {
+        lockstepInjectBattery();
+    }
 }
 
 // stack part

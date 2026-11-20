@@ -165,10 +165,27 @@ STATIC_UNIT_TESTED uint16_t voltageAdcToVoltage(const uint16_t src, const voltag
     return ((((uint32_t)src * config->vbatscale * getVrefMv() / 10 + (0xFFF * 5)) / (0xFFF * config->vbatresdivval)) / config->vbatresdivmultiplier);
 }
 
+#ifdef USE_SIMULATOR_BATTERY
+uint16_t simulatorBatteryVoltageCv = 0;  // 0.01 V, set by the lockstep bridge
+bool simulatorBatteryDirect = false;     // the meters take the simulator's samples, not the ADC's
+#endif
+
 void voltageMeterADCRefresh(void)
 {
     for (uint8_t i = 0; i < MAX_VOLTAGE_SENSOR_ADC && i < ARRAYLEN(voltageMeterAdcChannelMap); i++) {
         voltageMeterADCState_t *state = &voltageMeterADCStates[i];
+#ifdef USE_SIMULATOR_BATTERY
+        if (simulatorBatteryDirect) {
+            // the simulator's pack voltage is the board's VBAT sample; it has no ADC noise to filter
+            const uint16_t sample = i == VOLTAGE_SENSOR_ADC_VBAT ? simulatorBatteryVoltageCv : 0;
+            state->voltageDisplayFiltered = sample;
+            state->voltageUnfiltered = sample;
+#if defined(USE_BATTERY_VOLTAGE_SAG_COMPENSATION)
+            state->voltageSagFiltered = sample;
+#endif
+            continue;
+        }
+#endif
 #ifdef USE_ADC
         // store the battery voltage with some other recent battery voltage readings
 

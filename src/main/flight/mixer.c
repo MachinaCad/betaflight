@@ -713,6 +713,12 @@ FAST_CODE_NOINLINE void mixTable(timeUs_t currentTimeUs)
     float scaledAxisPidYaw =
         constrainf(pidData[FD_YAW].Sum, -yawPidSumLimit, yawPidSumLimit) / PID_MIXER_SCALING;
 
+#ifdef USE_SIMULATOR_MIXER_INPUT
+    mixerInputFlu[FD_ROLL] = scaledAxisPidRoll;
+    mixerInputFlu[FD_PITCH] = scaledAxisPidPitch;
+    mixerInputFlu[FD_YAW] = scaledAxisPidYaw;
+#endif
+
     if (!mixerConfig()->yaw_motors_reversed) {
         scaledAxisPidYaw = -scaledAxisPidYaw;
     }

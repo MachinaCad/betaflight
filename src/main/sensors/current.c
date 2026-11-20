@@ -144,8 +144,20 @@ void currentMeterADCInit(void)
     pt1FilterInit(&adciBatFilter, pt1FilterGain(GET_BATTERY_LPF_FREQUENCY(batteryConfig()->ibatLpfPeriod), HZ_TO_INTERVAL(50)));
 }
 
+#ifdef USE_SIMULATOR_BATTERY
+int32_t simulatorBatteryCurrentCa = 0;  // 0.01 A, set by the lockstep bridge
+#endif
+
 void currentMeterADCRefresh(int32_t lastUpdateAt)
 {
+#ifdef USE_SIMULATOR_BATTERY
+    if (simulatorBatteryDirect) {
+        currentMeterADCState.amperageLatest = simulatorBatteryCurrentCa;
+        currentMeterADCState.amperage = simulatorBatteryCurrentCa;
+        updateCurrentmAhDrawnState(&currentMeterADCState.mahDrawnState, simulatorBatteryCurrentCa, lastUpdateAt);
+        return;
+    }
+#endif
 #ifdef USE_ADC
     const uint16_t iBatSample = adcGetValue(ADC_CURRENT);
     currentMeterADCState.amperageLatest = currentMeterADCToCentiamps(iBatSample);

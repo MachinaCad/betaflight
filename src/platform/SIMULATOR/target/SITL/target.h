@@ -278,5 +278,9 @@ const char *targetGetConfigFile(void);
 // lockstep packet, so the firmware's own ADC meter code runs. No internal channels (VREFINT, the
 // core temperature): the reference is the nominal 3.3 V.
 #define USE_ADC
+// Machina fork, for the bridge's extension (MBXT, sitl.c): the mixer's input kept for the reply,
+// and the bridge's pack voltage and current as the meters' samples in place of the virtual ADC's.
+#define USE_SIMULATOR_MIXER_INPUT
+#define USE_SIMULATOR_BATTERY
 #undef USE_DSHOT_BITBANG
 #undef USE_DSHOT_TELEMETRY_STATS
