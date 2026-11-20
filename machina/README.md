@@ -10,7 +10,7 @@ sensors, or behind `SIMULATOR_BUILD`.
 
 Machina is engineering software for designing and verifying drones; its Betaflight bridge
 (`plugins/core_autopilot/betaflight/`, task `w1-s7-betaflight-bridge`) runs this SITL as a separate
-process in a container and speaks its UDP packets. It never links or imports Betaflight code.
+process in a container and speaks its lockstep packets. It never links or imports Betaflight code.
 
 ## What the fork changes, and why
 
@@ -25,10 +25,11 @@ process in a container and speaks its UDP packets. It never links or imports Bet
 | Lockstep packet version 1: magic, version, size, a sequence number and the tick in integer ns; eight ESC electrical speeds (rad/s) with a bit per ESC that answered; the pack's voltage (V) and current (A); a flag for a lost receiver link. The reply echoes seq and t_ns and carries the motors, the motor and notch frequencies, the gyro, the attitude estimate, the arming-disable and flight-mode flags, the failsafe phase, the battery as the firmware reads it, and status bits | D3's sequence integrity (a gap or a repeat is an error) and exact sensor timing; eRPM from Machina's ESC model rather than the ideal rotor speed; the bridge card's battery and status extension | `sequence`, `extension`, `esc_telemetry` |
 | A virtual ADC (`USE_ADC` in the SITL target) | The pack's voltage and current reach the firmware through its own ADC meters and calibration, filters and cell-count detection | `extension` |
 | Version 0, the 216-byte packet of Machina's probe P1c, is still accepted and answered as before | Older bridges and the probe's evidence stay valid | `spike_v0` |
+| The bridge's form, beside version 1: `--lockstep-socket <path>` (an AF_UNIX seqpacket connection instead of UDP; a closed peer ends the run with 0, a packet of another size is refused with 2), and version 0 followed by an `MBXT` block of version 1 (the sequence number echoed, the pack's voltage and current, C2's attitude quaternion, one MSP request in; the arming, mode, failsafe and battery state, the attitude estimate, the accelerometer, setpoints, PID sums, the mixer's normalised FLU input and the MSP response out). With `MBXT` the battery meters take the pack's values as their samples, unfiltered, from the packet that changes them | Machina's merged bridge (`w1-s7-betaflight-bridge`) speaks this form (its `patches/0002-machina-extension.patch`); with it the bridge builds this fork unchanged | `bridge_form`, and the bridge's own tests (`tests/cl_betaflight`) |
 
 The packet layouts are in `src/platform/SIMULATOR/sitl.c` (`lockstepStatePacket_t`,
-`lockstepReplyPacket_t`, `lockstepStateV1_t`, `lockstepReplyV1_t`) and, for Python, in
-`machina/harness/bf_packets.py`. Axes follow the Gazebo bridge (`ENABLE_GAZEBO_BRIDGE` 1): the
+`lockstepReplyPacket_t`, `lockstepStateV1_t`, `lockstepReplyV1_t`, `machinaStateExt_t`,
+`machinaReplyExt_t`) and, for Python, in `machina/harness/bf_packets.py`. Axes follow the Gazebo bridge (`ENABLE_GAZEBO_BRIDGE` 1): the
 simulator sends the gyro as (wx, -wy, wz) and the accelerometer as minus the specific force, in
 FLU body axes. In version 1 the reply's status bits are: 0 armed, 1 failsafe active, 2 RX
 receiving, 3 sequence error, 4 time error, 5 version error (3 to 5 latch), 6 a rate or force beyond
@@ -53,6 +54,7 @@ machina/build.sh unit sensor_gyro_unittest scheduler_unittest sitl_gyro_unittest
 machina/run.sh pytest         # the harness's own tests
 machina/run.sh checks         # the fast checks: spike_v0 board_rate esc_telemetry signs
                               # angle_horizon attitude sequence extension ports boot determinism
+                              # bridge_form
 ```
 
 `machina/run.sh probe <out.jsonl> --runs 1000 ...` flies cohorts with `machina/harness/bf_probe.py`.

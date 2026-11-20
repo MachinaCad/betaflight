@@ -3,7 +3,7 @@
     python checks.py --out /out [name ...]      (in the run image; machina/run.sh checks)
 
 Checks: spike_v0, board_rate, esc_telemetry, signs, angle_horizon, attitude, sequence, extension,
-ports, boot, determinism. Each writes ``<out>/checks/<name>.json`` with its criteria, the measured
+ports, boot, determinism, bridge_form. Each writes ``<out>/checks/<name>.json`` with its criteria, the measured
 values and pass or fail; the exit code is 1 if any check fails. They are the fast checks of
 docs/research/rig/plan.md (track D): P1's full criteria (1,000 runs per scenario, a
 pre-registered spread) run through the bridge (w1-s7-betaflight-bridge).
@@ -15,6 +15,8 @@ import argparse
 import dataclasses
 import json
 import math
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -509,6 +511,131 @@ def determinism(r: Result, work: Path, opt) -> None:
               "speedup_mean_min_max": [float(np.mean(speed)), min(speed), max(speed)]}
     r.expect(f"{opt.runs} runs: one trajectory", len(trajs) == 1, len(trajs))
     r.expect(f"{opt.runs} runs: one reply stream, bit for bit", len(replies) == 1, len(replies))
+
+
+BRIDGE_CONFIG = """set pwr_on_arm_grace = 0
+set small_angle = 180
+set acc_calibration = 0,0,0,1
+set runaway_takeoff_prevention = OFF
+set motor_pwm_protocol = DSHOT600
+set dshot_bidir = ON
+set motor_poles = 14
+set battery_meter = ADC
+set current_meter = ADC
+aux 0 0 0 1700 2100 0 0
+aux 1 1 1 1700 2100 0 0
+"""
+"""The bridge's base configuration (plugins/core_autopilot/betaflight/backend.py BASE_CONFIG), the
+parts this check needs: arming on AUX1, angle mode on AUX2, the battery meters on the ADC."""
+
+
+def _bridge_link(work: Path, eeprom: bytes):
+    d = Path(tempfile.mkdtemp(dir=work, prefix="bridge_"))
+    (d / "eeprom.bin").write_bytes(eeprom)
+    path = d / "bf.sock"
+    proc = subprocess.Popen([str(bp.ELF), "--lockstep", "--lockstep-passes", "16", "--lockstep-socket", str(path)],
+                            cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    t_end = time.monotonic() + 20.0
+    while True:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            s.connect(str(path))
+            break
+        except (FileNotFoundError, ConnectionRefusedError):
+            s.close()
+            if time.monotonic() > t_end or proc.poll() is not None:
+                proc.kill()
+                raise RuntimeError(f"no lockstep socket (exit {proc.poll()})") from None
+            time.sleep(0.01)
+    s.settimeout(5.0)
+    return proc, s
+
+
+def _bridge_state(k: int, q_c2, volts: float, amps: float, msp_cmd: int = 0, legacy: bool = False) -> bytes:
+    """The bridge's packet k (1 kHz) at rest in C2 attitude q_c2 (FLU to ENU): gyro (wx, -wy, wz),
+    accelerometer -(specific force), AUX1 armed from 3.5 s, AUX2 angle mode."""
+    w, x, y, z = q_c2
+    r = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                  [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                  [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+    f = r.T @ np.array([0.0, 0.0, pk.GRAVITY])
+    t = k / 1000.0
+    rc = [1500, 1500, 1000, 1500, 2000 if t >= 3.5 else 1000, 2000] + [1000] * 10
+    data = pk.LS_STATE.pack(t, 0.0, 0.0, 0.0, *(-f), w, x, y, z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 101325.0,
+                            0.0, 0.0, 0.0, 0.0, *rc, pk.FLAG_RC_FRESH, 0)
+    if legacy:
+        return data
+    flags = pk.MBXT_BATTERY | pk.MBXT_C2_ATTITUDE | (pk.MBXT_MSP if msp_cmd else 0)
+    return data + pk.MBXT_STATE.pack(b"MBXT", 1, pk.MBXT_STATE.size, k, flags, volts, amps, msp_cmd, 0, b"")
+
+
+@check
+def bridge_form(r: Result, work: Path, opt) -> None:
+    """The bridge's form (MBXT over --lockstep-socket), as Machina's merged Betaflight bridge sends
+    it: every reply the legacy reply and an MBXT block, the time and seq echoed; a pack step read in
+    the packet that carries it (battery state and MSP); at rest from boot in C2's attitude rolled
+    20 deg (as the bridge's pre-roll rests), the estimate reads +20 deg;
+    a legacy packet answered by the legacy reply; a closed socket ends the run (0), a packet of
+    another size is refused (2)."""
+    eeprom = _provision_text(BRIDGE_CONFIG, work)
+    roll = (math.cos(math.radians(10.0)), math.sin(math.radians(10.0)), 0.0, 0.0)  # +20 deg about x (FLU)
+    proc, s = _bridge_link(work, eeprom)
+    bad_echo, sizes, armed_at, step_reply, msp_reply, att = 0, set(), None, None, None, None
+    try:
+        for k in range(5000):
+            v, a = (14.8, 20.0) if k >= 4000 else (16.0, 5.0)
+            s.send(_bridge_state(k, roll, v, a, msp_cmd=130 if k == 4000 else 0))
+            data = s.recv(4096)
+            sizes.add(len(data))
+            rep = pk.LS_REPLY.unpack_from(data)
+            ext = pk.MBXT_REPLY.unpack_from(data, pk.LS_REPLY.size)
+            bad_echo += rep[0] != k / 1000.0 or ext[0] != b"MBXT" or ext[3] != k
+            if armed_at is None and ext[4] & 1:
+                armed_at = k / 1000.0
+            if k == 4000:
+                step_reply = {"vbat_cV": ext[10], "amperage_cA": ext[12]}
+                cells, _, _, _, amps, _, volts = struct.unpack_from("<BHBHhBH", ext[44][: ext[42]])
+                msp_reply = {"result": ext[41], "cells": cells, "volts": volts / 100.0, "amps": amps / 100.0}
+            if k == 4999:
+                att = [x / 10.0 for x in ext[19:22]]
+        s.send(_bridge_state(5000, roll, 14.8, 20.0, legacy=True))
+        legacy_size = len(s.recv(4096))
+    finally:
+        s.close()
+    closed_exit = proc.wait(10)
+    proc2, s2 = _bridge_link(work, eeprom)
+    try:
+        s2.send(b"\0" * 100)
+        refused_exit = proc2.wait(10)
+    finally:
+        s2.close()
+        if proc2.poll() is None:
+            proc2.kill()
+    r.data = {"reply_sizes": sorted(sizes), "armed_at": armed_at, "step_reply": step_reply, "msp": msp_reply,
+              "attitude_deg": att, "legacy_reply_size": legacy_size, "closed_exit": closed_exit,
+              "refused_exit": refused_exit}
+    r.expect("every reply 88 + 284 bytes, MBXT, time and seq echoed", sizes == {372} and bad_echo == 0, bad_echo)
+    r.expect("armed after AUX1 (3.5 s)", armed_at is not None and 3.5 <= armed_at < 5.0, armed_at)
+    r.expect("the pack step in the packet that carries it: 14.80 V, 20.00 A",
+             step_reply == {"vbat_cV": 1480, "amperage_cA": 2000}, step_reply)
+    r.expect("MSP_BATTERY_STATE in that packet: 4 cells, 14.8 V and 20.0 A within 1 %",
+             msp_reply is not None and msp_reply["result"] == 1 and msp_reply["cells"] == 4
+             and abs(msp_reply["volts"] - 14.8) <= 0.148 and abs(msp_reply["amps"] - 20.0) <= 0.2, msp_reply)
+    r.expect("C2 roll +20 deg, at rest from boot, reads +20 deg (within 1 deg), pitch 0", att is not None and abs(att[0] - 20.0) <= 1.0
+             and abs(att[1]) <= 1.0, att)
+    r.expect("a legacy packet is answered by the 88-byte legacy reply", legacy_size == 88, legacy_size)
+    r.expect("a closed socket ends the run with status 0", closed_exit == 0, closed_exit)
+    r.expect("a packet of another size is refused with status 2", refused_exit == 2, refused_exit)
+
+
+def _provision_text(cli: str, work: Path) -> bytes:
+    d = Path(tempfile.mkdtemp(dir=work, prefix="prov_"))
+    (d / "cfg.txt").write_text(cli)
+    out = subprocess.run([str(bp.ELF), "--config", "cfg.txt"], cwd=d, capture_output=True, text=True, timeout=60)
+    bad = [ln for ln in out.stdout.splitlines() if "ERROR" in ln or "Invalid" in ln]
+    if bad or not (d / "eeprom.bin").exists():
+        raise RuntimeError(f"provisioning failed: {bad or out.stdout[-500:]}")
+    return (d / "eeprom.bin").read_bytes()
 
 
 def main() -> int:

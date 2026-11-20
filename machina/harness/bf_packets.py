@@ -24,6 +24,12 @@ Lockstep, packet version 1 (the fork's ``lockstepStateV1_t`` and ``lockstepReply
   count, two reserved fields.
 
 ``--port-offset N`` adds N to every port.
+
+The bridge's form (Machina's w1-s7-betaflight-bridge, plugins/core_autopilot/betaflight/packets.py),
+also accepted: a version 0 state followed by an ``MBXT`` block of version 1 (``<4sHHIIffHH64s``,
+92 bytes: magic, version, size, seq, flags, battery V, battery A, MSP command and length, payload),
+answered by the version 0 reply followed by an ``MBXT`` reply block (``MBXT_REPLY``, 284 bytes), on
+the AF_UNIX seqpacket socket of ``--lockstep-socket``.
 """
 
 from __future__ import annotations
@@ -39,6 +45,9 @@ LS_STATE = struct.Struct("<18d4d16HII")
 LS_REPLY = struct.Struct("<d4f4f4f3f3fII")
 V1_STATE = struct.Struct("<IHHQq18d8d2d16HII")
 V1_REPLY = struct.Struct("<IHHQq8f8f8f3f3fIIII3fIHHiiiBBBBI")
+MBXT_STATE = struct.Struct("<4sHHIIffHH64s")
+MBXT_REPLY = struct.Struct("<4sHHI11I4f4h3ff3f3f3f4fhhHH128s")
+MBXT_BATTERY, MBXT_C2_ATTITUDE, MBXT_MSP = 1, 2, 4
 MAGIC = 0x3146424D  # "MBF1" in little-endian byte order
 VERSION_1 = 1
 MOTORS_V1 = 8
