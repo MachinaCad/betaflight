@@ -26,7 +26,7 @@ import bf_packets as pk
 import bf_probe as bp
 import msp
 import numpy as np
-from bf_pilot import euler_flu, qaxis, qmul
+from bf_pilot import SCRIPTS, euler_flu, qaxis, qmul, segments
 
 BOARD_HZ = 8000  # MPU-6000, ICM-426xx and the other InvenSense gyros (gyro_sync.c)
 SHIFT = -2.0  # board-rate runs cut the DShot detection and fly 2 s earlier
@@ -116,7 +116,7 @@ def spike_v0(r: Result, work: Path, opt) -> None:
 def board_rate(r: Result, work: Path, opt) -> None:
     """8 kHz: one gyro sample per packet, read at its own tick, never held; the RPM notch above
     the 1 kHz loop's 480 Hz ceiling, tracking the rotor; at 1 kHz the same flight clamps at 480."""
-    res, rec, rc, _ = run(board(script="punch"), work, log=Path(opt.out) / "board_rate_sitl.log")
+    res, rec, rc, _ = run(board(script="acro"), work, log=Path(opt.out) / "board_rate_sitl.log")
     r.expect("no deadlock, every echo right", not res["deadlock"] and res["bad_echo"] == 0, res["bad_echo"])
     r.expect("no packet error", res["status_or"] & pk.STATUS_ERRORS == 0, hex(res["status_or"]))
     arm = armed_rows(rc)
@@ -136,25 +136,23 @@ def board_rate(r: Result, work: Path, opt) -> None:
     # A held sample would show wherever consecutive samples differ, in this many packets:
     r.data["packets_where_a_held_sample_would_show"] = held
     r.expect("and that would show a held sample in > 95 % of packets", held > 0.95, held)
-    # The firmware's rate scale against the true rate: sitl.c writes 16.4 counts per deg/s, the
-    # virtual gyro reads 16.384 (2000 deg/s full scale), so the firmware sees rates 0.098 % high.
-    # Fitted over |rate| > 50 deg/s: sitl.c truncates to whole counts, which pulls small rates to zero.
+    # The firmware's rate scale against the true rate: sitl.c writes 16.4 counts per deg/s and the
+    # virtual gyro reads 16.384 (2000 deg/s full scale), so with the residual above exactly zero the
+    # firmware sees every rate 16.4 / 16.384 = 1.000977 times the true one, truncated to whole
+    # counts first (a pull towards zero of up to one count, 0.061 deg/s).
+    r.data["gyro_scale_firmware_over_true"] = SITL_GYRO_SCALE * GYRO_LSB
     true_deg = np.degrees(rc[rows][:, [COL["sent_x"], COL["sent_y"], COL["sent_z"]]]).ravel()
-    fast = np.abs(true_deg) > 50.0
-    slope = float(np.polyfit(true_deg[fast], (got[rows] - off).ravel()[fast], 1)[0])
     small = np.abs(true_deg) < 1.0
     r.data["truncation_bias_deg_s"] = float(np.mean(np.abs((got[rows] - off).ravel()[small]) - np.abs(true_deg[small])))
-    r.data["gyro_scale_firmware_over_true"] = slope
-    r.data["gyro_scale_expected"] = SITL_GYRO_SCALE * GYRO_LSB
     rotor_max = float(rec[:, 14:18].max() / (2 * math.pi))
     r.data |= {k: res.get(k) for k in ("notch_err_hz", "rotor_hz_range", "notch_hz_max", "speedup", "wall_s")}
-    r.expect("rotors pass 480 Hz in the punch", rotor_max > 500.0, rotor_max)
+    r.expect("rotors pass 500 Hz (the punch and flip of the acro run)", rotor_max > 500.0, rotor_max)
     r.expect("8 kHz: the notch passes 480 Hz", res["notch_hz_max"] > 500.0, res["notch_hz_max"])
     r.expect("8 kHz: notch error median below 0.5 Hz over 110 Hz to 0.47 of the loop rate",
              res["notch_err_hz"][0] < 0.5, res["notch_err_hz"])
-    res1k, _, _, _ = run(dataclasses.replace(board(script="punch"), gyro_rate=1000), work)
+    res1k, _, _, _ = run(dataclasses.replace(board(script="acro"), gyro_rate=1000), work)
     r.data["notch_hz_max_1khz"] = res1k["notch_hz_max"]
-    r.expect("1 kHz: the same punch clamps the notch at 480 Hz", res1k["notch_hz_max"] <= 480.0 + 1e-3,
+    r.expect("1 kHz: the same flight clamps the notch at 480 Hz", res1k["notch_hz_max"] <= 480.0 + 1e-3,
              res1k["notch_hz_max"])
 
 
@@ -223,24 +221,44 @@ def signs(r: Result, work: Path, opt) -> None:
                  abs(cw - ccw) > 0.3 or max(out[name]["max_rate_deg"]) > 1000.0, (cw, ccw, out[name]["max_rate_deg"]))
 
 
+def _wrap(deg):
+    return (np.asarray(deg) + 180.0) % 360.0 - 180.0
+
+
 @check
 def angle_horizon(r: Result, work: Path, opt) -> None:
-    """Angle and horizon modes: tilt commands of +-15 deg in roll and pitch are flown with their
-    signs, the firmware's attitude estimate follows the plant's in sign and size, and with the
-    accelerometer not negated (a negative control) angle mode does not hold the commanded tilt."""
+    """Angle mode: tilt commands of +-15 deg in roll and pitch are flown with their signs and
+    sizes. Horizon mode: a brief +-5 deg deflection tilts the quad with the stick's sign, and with
+    the stick centred the self-levelling halves the tilt within 0.3 s. In both, the firmware's
+    attitude estimate follows
+    the plant's; with the accelerometer not negated (a negative control) angle mode does not hold
+    the commanded tilt."""
     out = {}
+    cmd = [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)]
     for mode in ("angle", "horizon"):
-        res, rec, rc, _ = run(board(script=mode), work)
-        tilts = _rates(res)
+        f = board(script=mode)
+        res, rec, rc, _ = run(f, work)
+        tilts = res["segments"]
         out[mode] = {"tilts": tilts, "disarmed_at": res["disarmed_at"], "final_z": res["final_pos"][2]}
-        cmd = [(0, 15.0), (0, -15.0), (1, 15.0), (1, -15.0)]
-        for (axis, want), got in zip(cmd, tilts):
-            r.expect(f"{mode}: {'roll' if axis == 0 else 'pitch'} {want:+.0f} deg flown with its sign, within 3 deg",
-                     np.sign(got[axis]) == np.sign(want) and abs(got[axis] - want) <= 3.0, got[axis])
+        euler = np.degrees(np.array([euler_flu(q) for q in rec[:, 3:7]]))
+        segs = segments(SCRIPTS[mode], f.shift)
+        for i, (axis, sign) in enumerate(cmd):
+            name = f"{mode}: {'roll' if axis == 0 else 'pitch'} {'+' if sign > 0 else '-'}"
+            if mode == "angle":
+                got = tilts[i][3][axis]
+                r.expect(f"{name}15 deg flown with its sign, within 3 deg",
+                         np.sign(got) == sign and abs(got - 15.0 * sign) <= 3.0, got)
+                continue
+            got = tilts[2 * i][3][axis]
+            r.expect(f"{name}5 deg: tilts with the stick's sign", np.sign(got) == sign, got)
+            k0 = round(segs[2 * i + 1][0] * BOARD_HZ)
+            k1 = round(segs[2 * i + 1][1] * BOARD_HZ) - 1
+            a0, a1 = euler[k0, axis], euler[k1, axis]
+            r.expect(f"{name}5 deg: stick centred, self-levelling brings the tilt back by more than half in 0.3 s",
+                     np.sign(a0) == sign and abs(a1) < 0.5 * abs(a0), (a0, a1))
         arm = armed_rows(rc)
-        phys = np.degrees(np.array([euler_flu(q) for q in rec[arm][:, 3:7]]))
         est = rc[arm][:, [COL["att_roll"], COL["att_pitch"]]]
-        err = np.abs(est - phys[:, :2]).max(axis=0)
+        err = np.abs(_wrap(est - euler[arm][:, :2])).max(axis=0)
         out[mode]["estimate_max_err_deg"] = err
         r.expect(f"{mode}: the firmware's roll and pitch estimate within 3 deg of the plant's, armed",
                  err.max() <= 3.0, err)

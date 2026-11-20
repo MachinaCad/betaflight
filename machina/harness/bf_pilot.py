@@ -56,6 +56,20 @@ ANGLE_STEPS = (
     (8.0, 8.6, (None, 15.0, None), 0.0),
     (9.0, 9.6, (None, -15.0, None), 0.0),
 )
+# Horizon blends the stick's rate (acro) with self-levelling that fades as the stick moves out, so
+# a held deflection settles at a tilt where the two balance, not at d / 500 of angle_limit: the
+# script deflects briefly, then centres that stick for 0.3 s (a tilt command of 0 is the centred
+# stick), so the self-levelling acts alone, then hands the axis back to the position loop.
+HORIZON_STEPS = (
+    (6.0, 6.3, (5.0, None, None), 0.0),
+    (6.3, 6.6, (0.0, None, None), 0.0),
+    (7.0, 7.3, (-5.0, None, None), 0.0),
+    (7.3, 7.6, (0.0, None, None), 0.0),
+    (8.0, 8.3, (None, 5.0, None), 0.0),
+    (8.3, 8.6, (None, 0.0, None), 0.0),
+    (9.0, 9.3, (None, -5.0, None), 0.0),
+    (9.3, 9.6, (None, 0.0, None), 0.0),
+)
 SCRIPTS = {
     "hover": HOVER,
     "yaw_step": YAW_STEP,
@@ -63,7 +77,7 @@ SCRIPTS = {
     "acro": ACRO,
     "punch": PUNCH,
     "angle": ANGLE_STEPS,
-    "horizon": ANGLE_STEPS,
+    "horizon": HORIZON_STEPS,
 }
 MODE_OF_SCRIPT = {"angle": "angle", "horizon": "horizon"}
 
