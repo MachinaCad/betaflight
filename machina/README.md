@@ -63,12 +63,17 @@ pilot (acro, angle, horizon), the packet codecs, an MSP client, and `checks.py`.
 
 ## How Machina takes a release
 
-A qualified build is a tag on this fork, `machina/<upstream tag>-m<n>` (the first for this
-release will be `machina/2026.6.2-m1`). Machina's bridge pins the fork's URL, the tag and its
-commit hash in its `build.sh`, builds the SITL from that source in its own container, and runs its
-conformance and P1 tests on it; it takes a new tag only when those pass. A tag is made once P1's
-criteria pass through the bridge: 1,000 runs per scenario, no deadlock, sequence integrity, exact
-sensor timing, and a spread within a pre-registered bound.
+This fork is published at <https://github.com/MachinaCad/betaflight>, with this branch as its
+default.
+
+A release is a tag on this fork, `machina/<upstream tag>-m<n>`, on a commit of this branch, and a
+tag never moves. Each tag starts as a candidate. Machina's bridge pins the fork's URL, the tag and
+its commit hash in its `build.sh`, builds the SITL from that source in its own container, and runs
+its conformance and P1 tests on it. The candidate is qualified when P1's criteria pass through the
+bridge: 1,000 runs per scenario, no deadlock, sequence integrity, exact sensor timing, and a spread
+within a pre-registered bound. Machina's evidence document records the verdict, and a candidate
+that fails is followed by `-m<n+1>`. The first candidate is `machina/2026.6.2-m1`, on `e5a3894a7`,
+qualified at local scale on Nov 20.
 
 ## Licence and source
 
@@ -86,4 +91,4 @@ or support for that product, to give anyone who possesses the binary the complet
 source on a durable medium customarily used for software interchange, for no more than the cost of
 physically performing the distribution, or from a network server at no charge, as section 6 of the
 GPL requires. The source of every Machina tag is this repository at that tag, with its submodules.
-Requests: Machina, `alexst07@gmail.com`.
+Requests: an issue on this repository, <https://github.com/MachinaCad/betaflight/issues>.
